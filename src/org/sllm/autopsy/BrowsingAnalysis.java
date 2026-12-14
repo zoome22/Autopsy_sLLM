@@ -170,6 +170,7 @@ final class BrowsingAnalysis {
             "(?<![\\w@.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,})(?![\\w-])", Pattern.CASE_INSENSITIVE);
     private static final Pattern Q_FINDINGS = Pattern.compile(
             "삭제|지웠|지운|은폐|숨기|숨긴|안티\\s*포렌식|흔적|정황|의심|수상|위장|시크릿|비밀\\s*모드|인코그니토");
+    private static final Pattern Q_AROUND = Pattern.compile("전후|앞뒤|전에|후에|이전|이후|직전|직후|다음에|그\\s*다음|그러고|하고\\s*나서");
 
     /**
      * 질문에서 날짜 · 도메인 · 은폐 관련 어휘를 찾아 미리 돌릴 도구 호출을 만든다.
@@ -232,10 +233,45 @@ final class BrowsingAnalysis {
             }
         }
 
+        // "메가에서 받고 그 전후로 뭐 했어?" — 그 사이트를 쓴 시간대 앞뒤의 모든 기록.
+        // 모델이 사이트를 하나씩 바꿔 가며 찾다가 도구 횟수를 다 쓰는 일을 막는다.
+        if (Q_AROUND.matcher(q).find()) {
+            List<String> named = new ArrayList<>(hosts);
+            for (String h : sitesNamedIn(q)) {
+                if (!named.contains(h)) {
+                    named.add(h);
+                }
+            }
+            String[] window = named.isEmpty() ? null : aroundWindow(named.get(0));
+            if (window != null) {
+                out.add(Math.min(out.size(), 1), new String[]{"search_records", MiniJson.stringify(MiniJson.obj(
+                        "time_from", window[0], "time_to", window[1], "order", "asc", "limit", 50))});
+            }
+        }
+
         if (Q_FINDINGS.matcher(q).find()) {
             out.add(new String[]{"get_findings", "{}"});
         }
-        return out;
+        return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;
+    }
+
+    /** 그 호스트 기록의 처음 · 마지막 시각 앞뒤 30분(현지 시각 "yyyy-MM-dd HH:mm"). 기록이 없으면 null. */
+    private String[] aroundWindow(String host) {
+        long first = Long.MAX_VALUE;
+        long last = Long.MIN_VALUE;
+        for (WebRecord r : records) {
+            if (r.time > 0 && WebRecord.hostMatches(r.host, host)) {
+                first = Math.min(first, r.time);
+                last = Math.max(last, r.time);
+            }
+        }
+        if (first == Long.MAX_VALUE) {
+            return null;
+        }
+        java.time.format.DateTimeFormatter f = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+        return new String[]{
+            java.time.Instant.ofEpochSecond(first - 1800).atZone(zone).format(f),
+            java.time.Instant.ofEpochSecond(last + 1860).atZone(zone).format(f)};
     }
 
     /** 흔한 서비스의 한글 이름. 값은 도메인의 첫 이름표(coupang.com → coupang). */

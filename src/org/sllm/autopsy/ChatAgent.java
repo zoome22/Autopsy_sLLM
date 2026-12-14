@@ -85,10 +85,16 @@ final class ChatAgent {
         client.resetCancel();
         try {
             prefetch(question, l);
-            for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
+            for (int round = 0; round <= MAX_TOOL_ROUNDS; round++) {
                 String m = model;
-                boolean useTools = !noToolModels.contains(m);
-                Map<String, Object> body = MiniJson.obj("messages", useTools ? messages : plainMessages(messages),
+                // 마지막 차례는 도구 없이: 지금까지 찾은 기록으로 답을 마무리하게 한다.
+                boolean lastRound = round == MAX_TOOL_ROUNDS;
+                boolean useTools = !noToolModels.contains(m) && !lastRound;
+                if (lastRound) {
+                    l.onNotice("조회를 " + MAX_TOOL_ROUNDS + "번 했습니다. 지금까지 찾은 기록으로 답합니다.");
+                }
+                Map<String, Object> body = MiniJson.obj("messages",
+                        useTools ? messages : lastRound ? withFinalNudge(plainMessages(messages)) : plainMessages(messages),
                         "stream", true, "temperature", temperature);
                 if (useTools) {
                     body.put("tools", data.toolDefinitions());
@@ -180,7 +186,7 @@ final class ChatAgent {
                 if (looped[0]) {
                     l.onToken("\n\n(같은 내용이 되풀이되어 생성을 멈췄습니다)");
                 }
-                if (calls.isEmpty() || looped[0]) {
+                if (calls.isEmpty() || looped[0] || lastRound) {
                     messages.add(MiniJson.obj("role", "assistant", "content", text.toString()));
                     return Outcome.DONE;
                 }
@@ -213,6 +219,22 @@ final class ChatAgent {
             truncate(mark);
             throw ex;
         }
+    }
+
+    /**
+     * 도구 없이 마무리할 때 붙이는 지시. plainMessages 결과(사본)에만 붙이며, 마지막이 사용자
+     * 메시지면 그 뒤에 이어 써서 역할이 번갈아야 하는 템플릿도 통과하게 한다.
+     */
+    private static List<Map<String, Object>> withFinalNudge(List<Map<String, Object>> plain) {
+        String nudge = "더 조회하지 말고, 위에서 이미 찾은 기록만으로 지금 질문에 답하세요. "
+                + "찾지 못한 부분은 찾지 못했다고 쓰세요.";
+        Map<String, Object> last = plain.isEmpty() ? null : plain.get(plain.size() - 1);
+        if (last != null && "user".equals(last.get("role"))) {
+            last.put("content", last.get("content") + "\n\n" + nudge);
+        } else {
+            plain.add(MiniJson.obj("role", "user", "content", nudge));
+        }
+        return plain;
     }
 
     private static boolean rejectsTools(IOException ex) {

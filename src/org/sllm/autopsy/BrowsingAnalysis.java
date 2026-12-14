@@ -1,0 +1,525 @@
+package org.sllm.autopsy;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 대화 에이전트가 쓰는 자료 한 벌: 시각순 기록, 집계, 룰 탐지, 그리고 도구.
+ * 도구는 결정론적이고 결과 크기를 제한한다(작은 모델의 컨텍스트를 보호).
+ */
+final class BrowsingAnalysis {
+
+    static final int TOOL_RESULT_LIMIT = 6000;
+    private static final int DEFAULT_LIMIT = 20;
+    private static final int MAX_LIMIT = 50;
+    private static final Pattern TIME_ARG = Pattern.compile(
+            "^(\\d{4})-(\\d{1,2})-(\\d{1,2})(?:[ T](\\d{1,2})(?::(\\d{2}))?(?::(\\d{2}))?)?$");
+
+    static final class Finding {
+        final String id;
+        final String severity; // 상 · 중 · 하
+        final String title;
+        final String detail;
+        final List<String> evidence;
+        final String alternative;
+
+        Finding(String id, String severity, String title, String detail, List<String> evidence, String alternative) {
+            this.id = id;
+            this.severity = severity;
+            this.title = title;
+            this.detail = detail;
+            this.evidence = evidence;
+            this.alternative = alternative;
+        }
+    }
+
+    final List<WebRecord> records;
+    final BrowsingDigest digest;
+    final List<Finding> findings = new ArrayList<>();
+    final List<String> limits = new ArrayList<>();
+    private final ZoneId zone;
+
+    BrowsingAnalysis(List<WebRecord> input, ZoneId zone) {
+        this.zone = zone;
+        List<WebRecord> sorted = new ArrayList<>(input);
+        // 시각순. 시각이 없는 행은 뒤로.
+        sorted.sort(Comparator.comparingLong((WebRecord r) -> r.time <= 0 ? Long.MAX_VALUE : r.time));
+        this.records = Collections.unmodifiableList(sorted);
+        this.digest = BrowsingDigest.compute(sorted, zone);
+        scan();
+    }
+
+    // ------------------------------------------------------------ 룰 탐지
+
+    private void scan() {
+        limits.add("Autopsy 방문 기록에는 삭제 표시가 없다 — 기록 삭제 여부를 직접 판정할 수 없다.");
+        if (!digest.antiforensicHits.isEmpty()) {
+            findings.add(new Finding("HIS-002", "하", "안티포렌식 관련 어휘 검색·방문",
+                    String.join(", ", digest.antiforensicHits), evidenceForTerms(),
+                    "보안·포렌식 종사자나 학생이면 일상적인 검색어다. 직업 맥락을 먼저 확인할 것."));
+        }
+        int cross = digest.missingFromSearch.size() + digest.missingDownloadListed;
+        if (cross > 0) {
+            List<String> ev = new ArrayList<>();
+            digest.missingFromSearch.forEach(h -> ev.add("검색 출처: " + h));
+            digest.missingFromDownload.stream().limit(5).forEach(h -> ev.add("다운로드 출처: " + h));
+            findings.add(new Finding("HIS-003", "하", "교차 검증 도메인 불일치",
+                    "검색 " + digest.missingFromSearch.size() + "건 · 다운로드 " + digest.missingDownloadListed
+                    + "건 · 쿠키 전용 " + digest.missingCookieTotal + "건", ev,
+                    "다운로드 출처는 리디렉션된 CDN 주소, 쿠키는 서드파티가 대부분이라 정상적으로도 대량 발생한다."));
+        }
+    }
+
+    /** 어휘가 걸린 기록의 시각 · 종류 · 값(최대 8건). */
+    private List<String> evidenceForTerms() {
+        List<String> ev = new ArrayList<>();
+        for (WebRecord r : records) {
+            if (r.kind == WebRecord.Kind.COOKIE || r.kind == WebRecord.Kind.CACHE) {
+                continue;
+            }
+            if (BrowsingDigest.containsAf(r.url + " " + r.text)) {
+                ev.add(digest.time(r.time) + " [" + r.kind.key + "] " + clip(r.text.isEmpty() ? r.url : r.text, 100));
+                if (ev.size() >= 8) {
+                    break;
+                }
+            }
+        }
+        return ev;
+    }
+
+    String report() {
+        StringBuilder o = new StringBuilder();
+        o.append("[안티포렌식 징후 탐지] 히트 ").append(findings.size()).append("건 · 등급은 악성 정도가 아니라 확인 우선순위\n");
+        if (findings.isEmpty()) {
+            o.append("  히트 0건.\n");
+        }
+        for (Finding f : findings) {
+            o.append("\n[").append(f.severity).append("] ").append(f.title).append("  (").append(f.id).append(")\n");
+            o.append("  확인  ").append(f.detail).append('\n');
+            f.evidence.forEach(e -> o.append("        · ").append(e).append('\n'));
+            o.append("  대안  ").append(f.alternative).append('\n');
+        }
+        if (!limits.isEmpty()) {
+            o.append("\n[판정 한계]\n");
+            limits.forEach(l -> o.append("  · ").append(l).append('\n'));
+        }
+        return o.toString();
+    }
+
+    String inventory() {
+        Map<WebRecord.Kind, Integer> n = new EnumMap<>(WebRecord.Kind.class);
+        records.forEach(r -> n.merge(r.kind, 1, Integer::sum));
+        if (n.isEmpty()) {
+            return "(없음)";
+        }
+        StringBuilder b = new StringBuilder();
+        n.forEach((k, v) -> b.append(b.length() == 0 ? "" : " · ").append(k.key).append(' ').append(v).append("건"));
+        return b.toString();
+    }
+
+    // ------------------------------------------------------------ 지시문
+
+    static final String DEFAULT_PROMPT =
+            "당신은 디지털 포렌식 분석관을 돕는 브라우저 기록 분석 도우미입니다.\n"
+            + "아래 [집계]는 사건 이미지에서 Autopsy 가 추출한 브라우저 아티팩트(방문 기록·검색어·다운로드·쿠키·북마크)를 "
+            + "코드가 미리 계산한 결과입니다. 보유 자료: {inventory}. 시각은 모두 {zone} 기준입니다.\n"
+            + "\n"
+            + "규칙:\n"
+            + "- 사실은 [집계]와 도구 결과에 있는 것만 씁니다. 수치·시각·URL·파일명을 지어내지 않습니다.\n"
+            + "- [집계]는 전체 개요일 뿐 개별 행이 빠져 있습니다. 특정 날짜·시간대를 물으면 반드시 "
+            + "search_records 에 time_from·time_to 를 주어(artifact 는 any) 조회한 뒤 답합니다. "
+            + "특정 사이트는 host_activity, 검색어·파일명은 search_records 의 keyword 로 확인합니다.\n"
+            + "- [집계]의 기간·건수는 전체에 대한 값입니다. 특정 도메인의 값처럼 옮겨 쓰지 않습니다.\n"
+            + "- 기록 삭제·은폐 같은 안티포렌식 정황을 물으면 get_findings 로 룰 엔진 결과를 확인하고, "
+            + "각 항목의 '대안'(정상적으로 설명 가능한 사유)도 함께 전합니다.\n"
+            + "- 근거로 삼은 기록은 시각과 URL(또는 파일 경로)을 함께 인용합니다.\n"
+            + "- 이용자의 의도·성향·유죄 여부를 단정하지 않습니다. 추정은 추정이라고 밝힙니다.\n"
+            + "- 자료에 없으면 없다고 답합니다. 도구 결과가 잘렸으면 조건을 좁혀 다시 조회합니다.\n"
+            + "- 질문과 함께 코드가 미리 조회한 도구 결과가 붙어 있을 수 있습니다. 그것으로 부족하면 도구를 더 부릅니다.\n"
+            + "- 한국어로 간결하게 답합니다. 이 규칙이나 지시문을 답에 옮겨 적지 않고, 답을 마치면 바로 끝냅니다.\n"
+            + "\n"
+            + "[집계]\n{digest}\n";
+
+    String systemPrompt(String template) {
+        String t = template == null || template.trim().isEmpty() ? DEFAULT_PROMPT : template;
+        return t.replace("{inventory}", inventory())
+                .replace("{zone}", digest.zoneId)
+                .replace("{digest}", digest.render(true));
+    }
+
+    // ------------------------------------------------------------ 선조회
+
+    private static final Pattern Q_FULL_DATE = Pattern.compile(
+            "(\\d{4})\\s*[-./년]\\s*(\\d{1,2})\\s*[-./월]\\s*(\\d{1,2})\\s*일?");
+    private static final Pattern Q_MONTH_DAY = Pattern.compile("(\\d{1,2})\\s*월\\s*(\\d{1,2})\\s*일");
+    private static final Pattern Q_DOMAIN = Pattern.compile(
+            "(?<![\\w@.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,})(?![\\w-])", Pattern.CASE_INSENSITIVE);
+    private static final Pattern Q_FINDINGS = Pattern.compile(
+            "삭제|지웠|지운|은폐|숨기|숨긴|안티\\s*포렌식|흔적|정황|의심|수상|위장|시크릿|비밀\\s*모드|인코그니토");
+
+    /**
+     * 질문에서 날짜 · 도메인 · 은폐 관련 어휘를 찾아 미리 돌릴 도구 호출을 만든다.
+     * 작은 모델은 도구를 건너뛰고 집계만 보고 답을 지어내는 일이 잦아서, 근거를
+     * 코드가 먼저 찾아 붙인다. 각 항목은 {도구 이름, 인자 JSON}.
+     */
+    List<String[]> prefetch(String question) {
+        List<String[]> out = new ArrayList<>();
+        String q = question.toLowerCase(Locale.ROOT);
+
+        // 날짜(+ 시간대 어휘)
+        List<LocalDate> dates = new ArrayList<>();
+        Matcher m = Q_FULL_DATE.matcher(q);
+        while (m.find()) {
+            try {
+                dates.add(LocalDate.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)),
+                        Integer.parseInt(m.group(3))));
+            } catch (RuntimeException ex) {
+                // 날짜가 아님
+            }
+        }
+        if (dates.isEmpty()) {
+            m = Q_MONTH_DAY.matcher(q);
+            while (m.find()) {
+                LocalDate d = resolveYear(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)));
+                if (d != null) {
+                    dates.add(d);
+                }
+            }
+        }
+        String[] hours = dayPart(q);
+        for (LocalDate d : dates.subList(0, Math.min(dates.size(), 3))) {
+            out.add(new String[]{"search_records", MiniJson.stringify(MiniJson.obj(
+                    "time_from", d + " " + hours[0], "time_to", d + " " + hours[1], "limit", 50))});
+        }
+
+        // 도메인
+        Set<String> hosts = new LinkedHashSet<>();
+        m = Q_DOMAIN.matcher(q);
+        while (m.find()) {
+            String h = WebRecord.normalizeHost(m.group(1));
+            if (!h.matches(".*\\.(exe|zip|7z|rar|pdf|docx?|xlsx?|pptx?|txt|jpg|png|dll|msi)$")) {
+                hosts.add(h);
+            }
+        }
+        for (String h : hosts) {
+            if (out.size() >= 4) {
+                break;
+            }
+            out.add(new String[]{"host_activity", MiniJson.stringify(MiniJson.obj("host", h))});
+        }
+
+        if (Q_FINDINGS.matcher(q).find()) {
+            out.add(new String[]{"get_findings", "{}"});
+        }
+        return out;
+    }
+
+    /** "3월 11일" 의 연도: 그 날짜에 기록이 있는 해, 없으면 마지막 기록의 해. */
+    private LocalDate resolveYear(int month, int day) {
+        Set<Integer> years = new java.util.TreeSet<>(Collections.reverseOrder());
+        for (WebRecord r : records) {
+            if (r.time > 0) {
+                LocalDate d = java.time.Instant.ofEpochSecond(r.time).atZone(zone).toLocalDate();
+                if (d.getMonthValue() == month && d.getDayOfMonth() == day) {
+                    years.add(d.getYear());
+                }
+            }
+        }
+        int year;
+        if (!years.isEmpty()) {
+            year = years.iterator().next();
+        } else if (digest.lastTime > 0) {
+            year = java.time.Instant.ofEpochSecond(digest.lastTime).atZone(zone).getYear();
+        } else {
+            return null;
+        }
+        try {
+            return LocalDate.of(year, month, day);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    private static String[] dayPart(String q) {
+        if (q.contains("새벽")) {
+            return new String[]{"00:00", "05:59"};
+        }
+        if (q.contains("아침") || q.contains("오전")) {
+            return new String[]{"05:00", "11:59"};
+        }
+        if (q.contains("오후") || q.contains("낮")) {
+            return new String[]{"12:00", "17:59"};
+        }
+        if (q.contains("저녁") || q.contains("밤")) {
+            return new String[]{"18:00", "23:59"};
+        }
+        return new String[]{"00:00", "23:59"};
+    }
+
+    // ------------------------------------------------------------ 도구
+
+    List<Object> toolDefinitions() {
+        List<Object> kinds = MiniJson.arr("any", "history", "search", "download", "cookie", "bookmark", "cache");
+        return MiniJson.arr(
+                tool("search_records",
+                        "Search browser artifact rows (visits, search queries, downloads, cookies, bookmarks). "
+                        + "Use it to verify specific sites, keywords, file downloads or time ranges before answering. "
+                        + "Returns matching rows sorted by time and the total match count.",
+                        MiniJson.obj(
+                                "artifact", MiniJson.obj("type", "string", "enum", kinds,
+                                        "description", "Artifact type to search. Default any."),
+                                "keyword", MiniJson.obj("type", "string", "description",
+                                        "Case-insensitive text to find in URL, title, search term, cookie name or file path."),
+                                "host", MiniJson.obj("type", "string", "description",
+                                        "Domain such as example.com. Subdomains also match."),
+                                "time_from", MiniJson.obj("type", "string", "description",
+                                        "Inclusive start, e.g. 2024-03-01 or 2024-03-01 13:00."),
+                                "time_to", MiniJson.obj("type", "string", "description",
+                                        "Inclusive end, e.g. 2024-03-31 or 2024-03-01 18:00."),
+                                "order", MiniJson.obj("type", "string", "enum", MiniJson.arr("asc", "desc"),
+                                        "description", "asc = oldest first (default), desc = newest first."),
+                                "limit", MiniJson.obj("type", "integer", "description", "Rows to return, 1-50. Default 20.")),
+                        MiniJson.arr()),
+                tool("host_activity",
+                        "Summarize everything recorded for one domain across all artifact types: counts, first and last "
+                        + "time, sample titles, search terms and downloaded files. Also tells whether the domain is missing "
+                        + "from the visit history while present elsewhere.",
+                        MiniJson.obj("host", MiniJson.obj("type", "string", "description", "Domain such as example.com.")),
+                        MiniJson.arr("host")),
+                tool("get_findings",
+                        "Return the deterministic anti-forensic rule engine report (cleaner tools, cross-artifact mismatches, "
+                        + "long inactivity gaps) with the alternative benign explanation of each finding.",
+                        MiniJson.obj(), MiniJson.arr()));
+    }
+
+    private static Map<String, Object> tool(String name, String desc, Map<String, Object> props, List<Object> required) {
+        Map<String, Object> params = MiniJson.obj("type", "object", "properties", props);
+        if (!required.isEmpty()) {
+            params.put("required", required);
+        }
+        return MiniJson.obj("type", "function",
+                "function", MiniJson.obj("name", name, "description", desc, "parameters", params));
+    }
+
+    @SuppressWarnings("unchecked")
+    String runTool(String name, String argsJson) {
+        Map<String, Object> args;
+        try {
+            Object v = argsJson == null || argsJson.trim().isEmpty() ? null : MiniJson.parse(argsJson);
+            args = v instanceof Map ? (Map<String, Object>) v : MiniJson.obj();
+        } catch (RuntimeException ex) {
+            args = MiniJson.obj();
+        }
+        switch (name) {
+            case "search_records":
+                return searchRecords(args);
+            case "host_activity":
+                return hostActivity(args);
+            case "get_findings":
+                return clip(report() + "\n" + digest.detectionMaterial(), TOOL_RESULT_LIMIT);
+            default:
+                return "Error: unknown tool '" + name + "'.";
+        }
+    }
+
+    private static String str(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        return v == null ? "" : String.valueOf(v).trim();
+    }
+
+    /** "2024-03-01" · "2024-03-01 13:00" → epoch 초. end=true 면 그 단위의 끝. 못 읽으면 null. */
+    private Long parseTime(String s, boolean end) {
+        if (s.isEmpty()) {
+            return null;
+        }
+        Matcher m = TIME_ARG.matcher(s.trim());
+        if (!m.matches()) {
+            return null;
+        }
+        try {
+            LocalDate d = LocalDate.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)),
+                    Integer.parseInt(m.group(3)));
+            LocalDateTime t;
+            if (m.group(4) == null) {
+                t = end ? d.atTime(23, 59, 59) : d.atStartOfDay();
+            } else {
+                int h = Integer.parseInt(m.group(4));
+                if (m.group(5) == null) {
+                    t = d.atTime(h, end ? 59 : 0, end ? 59 : 0);
+                } else {
+                    int mi = Integer.parseInt(m.group(5));
+                    int se = m.group(6) == null ? (end ? 59 : 0) : Integer.parseInt(m.group(6));
+                    t = d.atTime(h, mi, se);
+                }
+            }
+            return t.atZone(zone).toEpochSecond();
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    private String searchRecords(Map<String, Object> args) {
+        String artifact = str(args, "artifact").toLowerCase(Locale.ROOT);
+        if (artifact.isEmpty()) {
+            artifact = "any";
+        }
+        WebRecord.Kind kind = WebRecord.Kind.fromKey(artifact);
+        if (!"any".equals(artifact) && kind == null) {
+            artifact = "any";
+        }
+        String keyword = str(args, "keyword").toLowerCase(Locale.ROOT);
+        String host = WebRecord.normalizeHost(str(args, "host"));
+        String fromArg = str(args, "time_from");
+        String toArg = str(args, "time_to");
+        Long from = parseTime(fromArg, false);
+        Long to = parseTime(toArg, true);
+        if ((!fromArg.isEmpty() && from == null) || (!toArg.isEmpty() && to == null)) {
+            return "Error: time_from / time_to 는 2024-03-01 또는 2024-03-01 13:00 형식으로 주세요.";
+        }
+        boolean desc = "desc".equalsIgnoreCase(str(args, "order"));
+        int limit = DEFAULT_LIMIT;
+        Object l = args.get("limit");
+        if (l instanceof Number) {
+            limit = ((Number) l).intValue();
+        }
+        limit = Math.max(1, Math.min(MAX_LIMIT, limit));
+
+        List<WebRecord> hits = new ArrayList<>();
+        for (WebRecord r : records) {
+            if (kind != null && r.kind != kind) {
+                continue;
+            }
+            if (!WebRecord.hostMatches(r.host, host)) {
+                continue;
+            }
+            if (!keyword.isEmpty()
+                    && !(r.url + "\n" + r.text + "\n" + r.host).toLowerCase(Locale.ROOT).contains(keyword)) {
+                continue;
+            }
+            if (from != null || to != null) {
+                if (r.time <= 0 || (from != null && r.time < from) || (to != null && r.time > to)) {
+                    continue;
+                }
+            }
+            hits.add(r);
+        }
+        if (desc) {
+            Collections.reverse(hits);
+        }
+        StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
+        if (hits.isEmpty()) {
+            o.append(". 조건: artifact=").append(artifact);
+            if (!keyword.isEmpty()) {
+                o.append(", keyword=").append(keyword);
+            }
+            if (!host.isEmpty()) {
+                o.append(", host=").append(host);
+            }
+            if (!fromArg.isEmpty()) {
+                o.append(", from=").append(fromArg);
+            }
+            if (!toArg.isEmpty()) {
+                o.append(", to=").append(toArg);
+            }
+            return o.append('\n').toString();
+        }
+        int shown = Math.min(hits.size(), limit);
+        o.append(" (").append(desc ? "최신순" : "시각순").append(' ').append(shown).append("건 표시)\n");
+        for (int i = 0; i < shown; i++) {
+            String line = formatRecord(i + 1, hits.get(i));
+            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
+                o.append("… 결과가 길어 ").append(i).append("건에서 잘랐습니다. 조건을 좁혀 다시 조회하세요.\n");
+                break;
+            }
+            o.append(line);
+        }
+        return o.toString();
+    }
+
+    private String formatRecord(int n, WebRecord r) {
+        StringBuilder o = new StringBuilder();
+        o.append(n).append(". [").append(r.kind.key).append("] ").append(r.time > 0 ? digest.time(r.time) : "(시각 없음)");
+        if (!r.browser.isEmpty()) {
+            o.append(" | ").append(r.browser);
+        }
+        if (!r.user.isEmpty()) {
+            o.append(" | user ").append(r.user);
+        }
+        if (!r.host.isEmpty()) {
+            o.append(" | ").append(r.host);
+        }
+        if (!r.text.isEmpty()) {
+            o.append(" | ").append(clip(r.text, 120));
+        }
+        if (!r.url.isEmpty()) {
+            o.append(" | ").append(clip(r.url, 160));
+        }
+        if (!r.extra.isEmpty()) {
+            o.append(" | ").append(clip(r.extra, 80));
+        }
+        return o.append('\n').toString();
+    }
+
+    private String hostActivity(Map<String, Object> args) {
+        String host = WebRecord.normalizeHost(str(args, "host"));
+        if (host.isEmpty()) {
+            return "Error: host 를 주세요 (예: example.com).";
+        }
+        Map<WebRecord.Kind, long[]> stat = new EnumMap<>(WebRecord.Kind.class); // count, first, last
+        Map<WebRecord.Kind, Set<String>> samples = new EnumMap<>(WebRecord.Kind.class);
+        boolean anyHistory = false;
+        for (WebRecord r : records) {
+            if (r.kind == WebRecord.Kind.HISTORY) {
+                anyHistory = true;
+            }
+            if (!WebRecord.hostMatches(r.host, host)) {
+                continue;
+            }
+            long[] s = stat.computeIfAbsent(r.kind, k -> new long[3]);
+            s[0]++;
+            if (r.time > 0) {
+                s[1] = s[1] == 0 ? r.time : Math.min(s[1], r.time);
+                s[2] = Math.max(s[2], r.time);
+            }
+            Set<String> sm = samples.computeIfAbsent(r.kind, k -> new LinkedHashSet<>());
+            String sample = r.text.isEmpty() ? r.url : r.text;
+            if (!sample.isEmpty() && sm.size() < 8) {
+                sm.add(clip(sample, 120));
+            }
+        }
+        if (stat.isEmpty()) {
+            return host + ": 어떤 아티팩트에도 기록이 없습니다.\n";
+        }
+        StringBuilder o = new StringBuilder(host).append(" 관련 기록\n");
+        stat.forEach((k, s) -> {
+            o.append("- ").append(k.key).append(' ').append(s[0]).append("건");
+            if (s[1] > 0) {
+                o.append(" (").append(digest.time(s[1])).append(" ~ ").append(digest.time(s[2])).append(')');
+            }
+            o.append('\n');
+            samples.getOrDefault(k, Collections.emptySet()).forEach(x -> o.append("    · ").append(x).append('\n'));
+        });
+        if (anyHistory && !stat.containsKey(WebRecord.Kind.HISTORY)) {
+            o.append("참고: 방문 기록(history)에는 이 도메인이 없고 다른 아티팩트에만 남아 있습니다. "
+                    + "선택 삭제·시크릿 모드·서드파티 요청(광고·임베드) 등 여러 원인이 가능합니다.\n");
+        }
+        return clip(o.toString(), TOOL_RESULT_LIMIT);
+    }
+
+    static String clip(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+}

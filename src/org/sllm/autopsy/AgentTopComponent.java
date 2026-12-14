@@ -127,6 +127,13 @@ public final class AgentTopComponent extends TopComponent {
             tc.open();
         }
         tc.requestActive();
+        // 따로 뜨는 창이 Autopsy 본 창 뒤에 숨지 않게 앞으로 가져온다
+        javax.swing.SwingUtilities.invokeLater(() -> {
+            java.awt.Window w = javax.swing.SwingUtilities.getWindowAncestor(tc);
+            if (w != null && w != WindowManager.getDefault().getMainWindow()) {
+                w.toFront();
+            }
+        });
     }
 
     @Override
@@ -422,8 +429,14 @@ public final class AgentTopComponent extends TopComponent {
                 } catch (Exception ex) {
                     Throwable t = ex.getCause() == null ? ex : ex.getCause();
                     LOG.log(Level.WARNING, "sLLM: prepare failed", t);
+                    if (SllmSettings.isLocal() && models.getItemCount() == 0) {
+                        // 처음 띄운 모델이 실패해도 다른 모델을 고를 수 있게 목록은 채운다
+                        List<String> local = SllmSettings.localModels();
+                        fillModels(local, local.contains(SllmSettings.localModel()) ? SllmSettings.localModel() : "");
+                    }
                     setState(State.PROBLEM);
-                    status(RED, "준비하지 못했습니다 — 아래 메시지를 보세요.", "다시 시도", AgentTopComponent.this::prepare);
+                    status(RED, "준비하지 못했습니다 — 아래 메시지를 보세요."
+                            + (models.getItemCount() > 1 ? " 다른 모델은 위 '모델' 목록에서 고를 수 있습니다." : ""), "다시 시도", AgentTopComponent.this::prepare);
                     transcript.block(Transcript.Kind.ERROR, t.getMessage());
                     return;
                 }
@@ -437,7 +450,7 @@ public final class AgentTopComponent extends TopComponent {
         if (SllmSettings.isLocal()) {
             p.modelList = SllmSettings.localModels();
             String want = p.modelList.contains(SllmSettings.localModel()) ? SllmSettings.localModel()
-                    : p.modelList.get(0);
+                    : SllmSettings.defaultLocalModel(p.modelList);
             boolean up = p.client.health() == 200;
             if (up && !ServerLauncher.isRunning()) {
                 // 사용자가 직접 띄운 서버가 같은 포트에 있다 — 그대로 쓴다
@@ -469,19 +482,24 @@ public final class AgentTopComponent extends TopComponent {
         p.model = p.modelList.contains(saved) ? saved : (p.modelList.isEmpty() ? "" : p.modelList.get(0));
     }
 
-    private void ready(Prepared p, long dsKey) {
+    /** 모델 목록을 채운다. 코드가 채우는 동안에는 선택 이벤트를 무시한다. */
+    private void fillModels(List<String> list, String selected) {
         quiet = true;
         try {
             models.removeAllItems();
-            for (String m : p.modelList) {
+            for (String m : list) {
                 models.addItem(m);
             }
-            if (!p.model.isEmpty()) {
-                models.setSelectedItem(p.model);
+            if (!selected.isEmpty()) {
+                models.setSelectedItem(selected);
             }
         } finally {
             quiet = false;
         }
+    }
+
+    private void ready(Prepared p, long dsKey) {
+        fillModels(p.modelList, p.model);
         p.notes.forEach(n -> transcript.block(Transcript.Kind.SYSTEM, n));
 
         if (p.data == null) {

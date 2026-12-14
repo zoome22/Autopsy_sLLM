@@ -152,6 +152,20 @@ final class SllmSettings {
         return modelsIn(new File(modelDir()));
     }
 
+    /** 고른 모델이 없을 때 쓸 모델: 가장 작은 파일(빨리 뜨고 GPU 메모리를 덜 쓴다). */
+    static String defaultLocalModel(List<String> models) {
+        String best = models.isEmpty() ? "" : models.get(0);
+        long bestSize = Long.MAX_VALUE;
+        for (String m : models) {
+            long size = new File(modelDir(), m).length();
+            if (size > 0 && size < bestSize) {
+                best = m;
+                bestSize = size;
+            }
+        }
+        return best;
+    }
+
     private static List<String> modelsIn(File dir) {
         List<String> out = new ArrayList<>();
         File[] files = dir.listFiles();
@@ -192,6 +206,15 @@ final class SllmSettings {
     // ------------------------------------------------------------ 창
 
     /** 설정 창. 저장했으면 true. */
+    /** 글자를 칠 때마다(붙여넣기 포함) 확인 문구를 갱신한다. */
+    private static void onEdit(JTextField f, Runnable r) {
+        f.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { r.run(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { r.run(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { r.run(); }
+        });
+    }
+
     static boolean showDialog(Component parent) {
         JRadioButton local = new JRadioButton("이 PC 에서 모델 실행  (llama.cpp — 권장)");
         JRadioButton remote = new JRadioButton("이미 실행 중인 서버에 연결  (Ollama · LM Studio · llama-server · vLLM …)");
@@ -208,7 +231,9 @@ final class SllmSettings {
             File exe = new File(serverDir.getText().trim(), "llama-server.exe");
             String md = modelDir.getText().trim().isEmpty() ? serverDir.getText().trim() : modelDir.getText().trim();
             int n = modelsIn(new File(md)).size();
-            if (!exe.isFile()) {
+            if (serverDir.getText().trim().isEmpty()) {
+                localCheck.setText("llama-server.exe 가 있는 폴더를 고르세요.");
+            } else if (!exe.isFile()) {
                 localCheck.setText("<html><font color='#b00020'>이 폴더에 llama-server.exe 가 없습니다.</font></html>");
             } else if (n == 0) {
                 localCheck.setText("<html><font color='#b00020'>모델 폴더에 .gguf 파일이 없습니다.</font></html>");
@@ -222,8 +247,8 @@ final class SllmSettings {
                 note("llama.cpp 릴리스를 푼 폴더(llama-server.exe 가 있는 곳)를 고르세요. "
                         + "모델은 창 위 '모델' 목록에서 고르며, 바꾸면 서버가 그 모델로 다시 뜹니다."),
                 localCheck);
-        serverDir.addActionListener(e -> check.run());
-        modelDir.addActionListener(e -> check.run());
+        onEdit(serverDir, check);
+        onEdit(modelDir, check);
         check.run();
 
         // --- 서버 연결

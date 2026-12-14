@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mode version="2.4">
     <name unique="sllmAgent"/>
-    <kind type="editor"/>
+    <kind type="view"/>
     <state type="separated"/>
     <bounds x="120" y="80" width="960" height="760"/>
     <frame state="0"/>

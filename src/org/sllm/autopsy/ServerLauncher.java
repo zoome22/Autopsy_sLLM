@@ -85,7 +85,9 @@ final class ServerLauncher {
         int dots = 0;
         while (System.currentTimeMillis() < deadline) {
             if (!isRunning()) {
-                throw new IOException("llama-server 가 모델을 띄우지 못하고 종료했습니다. 마지막 로그:\n" + tail(12));
+                String log = tail(12);
+                throw new IOException("llama-server 가 모델을 띄우지 못하고 종료했습니다." + explain(log)
+                        + "\n마지막 로그:\n" + log);
             }
             int code = probe.health();
             if (code == 200) {
@@ -132,5 +134,26 @@ final class ServerLauncher {
             p.destroyForcibly();
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** 흔한 실패 원인을 한 줄로. 모르면 빈 문자열. */
+    static String explain(String log) {
+        String l = log.toLowerCase(java.util.Locale.ROOT);
+        if (l.contains("unknown pre-tokenizer") || l.contains("unknown model architecture")
+                || l.contains("unknown architecture")) {
+            return "\n→ 이 llama-server 버전이 이 모델 형식을 지원하지 않습니다. 목록에서 다른 모델을 고르거나, "
+                    + "llama.cpp 를 새 버전으로 바꾸세요.";
+        }
+        if (l.contains("out of memory") || l.contains("failed to allocate") || l.contains("cudamalloc")) {
+            return "\n→ GPU 메모리가 모자랍니다. 더 작은 모델을 고르거나, 고급 설정에서 GPU 레이어 수를 줄이거나 "
+                    + "컨텍스트 크기를 낮추세요.";
+        }
+        if (l.contains("failed to open") || l.contains("no such file") || l.contains("invalid magic")) {
+            return "\n→ 모델 파일을 읽지 못했습니다. 파일이 온전한 .gguf 인지 확인하세요.";
+        }
+        if (l.contains("address already in use") || l.contains("couldn't bind") || l.contains("failed to bind")) {
+            return "\n→ 포트가 이미 쓰이고 있습니다. 고급 설정에서 다른 포트를 고르세요.";
+        }
+        return "";
     }
 }

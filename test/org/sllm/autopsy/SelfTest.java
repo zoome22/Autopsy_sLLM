@@ -9,8 +9,8 @@ import java.util.Map;
 /**
  * Autopsy 없이 도는 자체 시험. 합성 기록으로 집계 · 룰 탐지 · 선조회 · 도구 · 대화 보조 함수를 확인한다.
  * <pre>
- *   .\test.ps1                                  # 오프라인 시험만
- *   .\test.ps1 -Url http://127.0.0.1:8080       # 떠 있는 LLM 서버에 질문 하나까지
+ *   .\build.ps1 -Test                                 # 오프라인 시험만
+ *   .\build.ps1 -Test -Url http://127.0.0.1:8080      # 떠 있는 LLM 서버에 질문 하나까지
  * </pre>
  */
 public final class SelfTest {

@@ -12,7 +12,7 @@ Autopsy 케이스의 웹 기록(방문 · 검색어 · 다운로드 · 북마크
 
 | | 할 일 |
 |---|---|
-| 1. 플러그인 | [Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 `org-sllm-autopsy.nbm` 을 받아 Autopsy **Tools › Plugins › Downloaded › Add Plugins** 로 설치. 소스에서는 Autopsy 를 닫고 `.\install.ps1` (JDK 17+) |
+| 1. 플러그인 | [Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 `org-sllm-autopsy.nbm` 을 받아 Autopsy **Tools › Plugins › Downloaded › Add Plugins** 로 설치. 소스에서는 Autopsy 를 닫고 `.\build.ps1 -Install` (JDK 17+) |
 | 2. LLM | [llama.cpp 릴리스](https://github.com/ggml-org/llama.cpp/releases)의 Windows zip 을 풀고(NVIDIA 는 `cuda` 판과 `cudart`), 같은 폴더에 `.gguf` 모델을 둡니다 |
 | 3. 실행 | 케이스를 열고 **Tools › sLLM 브라우저 분석** → 처음 한 번 그 폴더를 고르면 끝 |
 
@@ -50,9 +50,9 @@ RTX 3060 Ti 8 GB · llama.cpp b10635 · Q4_K_M, 시험 질문 6개 기준.
 ## 개발
 
 ```powershell
-.\build.ps1      # build\org-sllm-autopsy.nbm  (JDK 17+, 설치된 Autopsy 의 jar 사용. -AutopsyDir 로 위치 지정)
-.\test.ps1       # Autopsy 없이 도는 자체 시험.  -Url http://127.0.0.1:8080 이면 LLM 질문 하나까지
-.\install.ps1    # 빌드 결과를 %APPDATA%\autopsy 에 설치.  -Uninstall 로 제거
+.\build.ps1             # build\org-sllm-autopsy.nbm 만들기 (JDK 17+, 설치된 Autopsy 의 jar 사용)
+.\build.ps1 -Install    # 만들고 Autopsy 에 설치 (-Uninstall 로 제거)
+.\build.ps1 -Test       # Autopsy 없이 도는 자체 시험 (-Url http://127.0.0.1:8080 이면 LLM 질문까지)
 ```
 
 | 파일 | 하는 일 |

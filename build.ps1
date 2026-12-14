@@ -1,9 +1,17 @@
-﻿# Autopsy 플러그인(.nbm) 빌드. NetBeans · Ant 없이 JDK 와 설치된 Autopsy 의 jar 만 쓴다.
-#   .\build.ps1                                  # 기본 Autopsy 위치
-#   .\build.ps1 -AutopsyDir "D:\Autopsy-4.22.0"
-# 결과: build\org-sllm-autopsy.nbm  → .\install.ps1 또는 Autopsy: Tools > Plugins > Downloaded > Add Plugins
+﻿# 빌드 · 설치 · 시험을 이 스크립트 하나로 한다. 필요: JDK 17+, 설치된 Autopsy 4.22.
+#   .\build.ps1                     # build\org-sllm-autopsy.nbm 만들기
+#   .\build.ps1 -Install            # 만들고 Autopsy 사용자 폴더(%APPDATA%\autopsy)에 설치(Autopsy 를 닫고)
+#   .\build.ps1 -Uninstall          # 제거
+#   .\build.ps1 -Test               # Autopsy 없이 도는 자체 시험.  -Url http://127.0.0.1:8080 이면 LLM 질문까지
+#   -AutopsyDir "D:\Autopsy-4.22.0"  Autopsy 가 기본 위치가 아닐 때
 param(
+    [switch]$Install,
+    [switch]$Uninstall,
+    [switch]$Test,
+    [string]$Url = '',
     [string]$AutopsyDir = $(if ($env:AUTOPSY_HOME) { $env:AUTOPSY_HOME } else { 'C:\Program Files\Autopsy-4.22.0' }),
+    [string]$UserDir = (Join-Path $env:APPDATA 'autopsy'),
+    [switch]$Force,   # Autopsy 가 켜져 있어도 설치 · 제거(다른 사용자 폴더일 때)
     [string]$Version = '1.0'
 )
 $ErrorActionPreference = 'Stop'
@@ -17,12 +25,53 @@ $classes = Join-Path $build 'classes'
 $cnb     = 'org.sllm.autopsy'
 $jarName = 'org-sllm-autopsy.jar'
 
+$nbmPath = Join-Path $build 'org-sllm-autopsy.nbm'
+$installed = @('modules\org-sllm-autopsy.jar', 'config\Modules\org-sllm-autopsy.xml', 'update_tracking\org-sllm-autopsy.xml')
+
+function Find-Jdk([string]$tool) {
+    $t = (Get-Command $tool -ErrorAction SilentlyContinue).Source
+    if (-not $t -and $env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\$tool.exe")) { $t = "$env:JAVA_HOME\bin\$tool.exe" }
+    if (-not $t) { throw "$tool 를 찾을 수 없습니다. JDK 17 이상을 설치하세요(PATH 또는 JAVA_HOME)." }
+    $t
+}
+function Assert-AutopsyClosed {
+    if (-not $Force -and (Get-Process autopsy64 -ErrorAction SilentlyContinue)) {
+        throw 'Autopsy 가 실행 중입니다. 닫은 뒤 다시 실행하세요.'
+    }
+}
+
+# ---- 시험: Autopsy · NetBeans API 를 쓰지 않는 클래스만 컴파일해 돌린다
+if ($Test) {
+    $out = Join-Path $build 'test'
+    if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+    New-Item -ItemType Directory -Force $out | Out-Null
+    $pkg = Join-Path $src 'org\sllm\autopsy'
+    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent') |
+        ForEach-Object { Join-Path $pkg "$_.java" }
+    $files += Join-Path $root 'test\org\sllm\autopsy\SelfTest.java'
+    & (Find-Jdk 'javac') -encoding UTF-8 --release 17 -nowarn -d $out @files
+    if ($LASTEXITCODE -ne 0) { throw 'javac 실패' }
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    & (Find-Jdk 'java') '-Dstdout.encoding=UTF-8' -cp $out org.sllm.autopsy.SelfTest $Url
+    exit $LASTEXITCODE
+}
+
+# ---- 제거
+if ($Uninstall) {
+    Assert-AutopsyClosed
+    foreach ($f in $installed) {
+        $p = Join-Path $UserDir $f
+        if (Test-Path $p) { Remove-Item -Force $p; Write-Host "삭제: $p" }
+    }
+    Write-Host '제거했습니다.'
+    exit 0
+}
+if ($Install) { Assert-AutopsyClosed }
+
 if (-not (Test-Path "$AutopsyDir\autopsy\modules\org-sleuthkit-autopsy-core.jar")) {
     throw "Autopsy 를 찾을 수 없습니다: $AutopsyDir  (-AutopsyDir 로 지정)"
 }
-$javac = (Get-Command javac -ErrorAction SilentlyContinue).Source
-if (-not $javac -and $env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\javac.exe")) { $javac = "$env:JAVA_HOME\bin\javac.exe" }
-if (-not $javac) { throw 'javac 를 찾을 수 없습니다. JDK 17 이상을 설치하세요(PATH 또는 JAVA_HOME).' }
+$javac = Find-Jdk 'javac'
 
 # ---- 컴파일 클래스패스: 실제로 import 하는 모듈만
 function Find-Jar([string]$name) {
@@ -154,7 +203,6 @@ $configXml = @"
     <param name="reloadable">false</param>
 </module>
 "@
-$nbmPath = Join-Path $build 'org-sllm-autopsy.nbm'
 $fs = [IO.File]::Open($nbmPath, 'Create')
 $zip = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
 Add-Entry $zip 'Info/info.xml' ([Text.Encoding]::UTF8.GetBytes($infoXml))
@@ -164,3 +212,17 @@ $zip.Dispose(); $fs.Dispose()
 
 Write-Host "의존 모듈: $deps"
 Write-Host "완료: $nbmPath"
+
+# ---- 설치: .nbm 의 netbeans/ 아래를 사용자 폴더에 푼다(Tools > Plugins 로 설치한 것과 같다)
+if ($Install) {
+    $z = [IO.Compression.ZipFile]::OpenRead($nbmPath)
+    try {
+        foreach ($e in $z.Entries) {
+            if (-not $e.FullName.StartsWith('netbeans/') -or -not $e.Name) { continue }
+            $dst = Join-Path $UserDir ($e.FullName.Substring('netbeans/'.Length))
+            New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)
+        }
+    } finally { $z.Dispose() }
+    Write-Host "설치: $UserDir  → Autopsy 를 켜고 케이스를 연 뒤 Tools > sLLM 브라우저 분석"
+}

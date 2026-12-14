@@ -10,14 +10,40 @@ Autopsy 케이스의 웹 기록(방문 · 검색어 · 다운로드 · 북마크
 
 ## 설치
 
-| | 할 일 |
-|---|---|
-| 1. 플러그인 | [Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 `org-sllm-autopsy.nbm` 을 받아 Autopsy **Tools › Plugins › Downloaded › Add Plugins** 로 설치. 소스에서는 Autopsy 를 닫고 `.\build.ps1 -Install` (JDK 17+) |
-| 2. LLM | [llama.cpp 릴리스](https://github.com/ggml-org/llama.cpp/releases)의 Windows zip 을 풀고(NVIDIA 는 `cuda` 판과 `cudart`), 같은 폴더에 `.gguf` 모델을 둡니다 |
-| 3. 실행 | 케이스를 열고 **Tools › sLLM 브라우저 분석** → 처음 한 번 그 폴더를 고르면 끝 |
+[Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 아래 파일을 받습니다. 인터넷이 없는 분석 PC 라면
+다른 PC 에서 받아 USB 로 옮기면 됩니다(설치 후에는 인터넷을 쓰지 않습니다).
 
-Ollama · LM Studio 같은 서버가 이미 있으면 3에서 **이미 실행 중인 서버에 연결**을 고르고 주소를 넣습니다.
-케이스에는 **Recent Activity** 인제스트가 돌아 있어야 합니다.
+| 파일 | 무엇 | 언제 |
+|---|---|---|
+| `org-sllm-autopsy.nbm` | 플러그인 | 항상 |
+| `llama-server-b10635-win-x64-cuda.zip` (512 MB) | 모델을 돌리는 엔진(GPU) | NVIDIA 그래픽카드. 명령 프롬프트에서 `nvidia-smi` 를 쳐 오른쪽 위 `CUDA Version` 이 13.0 이상이어야 합니다(아니면 드라이버 업데이트) |
+| `llama-server-b10635-win-x64-cpu.zip` (16 MB) | 모델을 돌리는 엔진(CPU) | 그래픽카드가 없거나 NVIDIA 가 아닐 때. GPU 판보다 7배쯤 느립니다 |
+
+**1. 엔진과 모델** — 엔진 zip 을 원하는 곳에 풀고(예: `C:\sllm\engine`), 그 폴더에 모델 파일(`.gguf`)을 하나 이상 넣습니다.
+모델은 [Hugging Face](https://huggingface.co/models?library=gguf) 에서 이름 + `GGUF` 로 찾아 `Q4_K_M` 파일을 받습니다.
+
+| GPU 메모리 | 추천 모델 |
+|---|---|
+| 8 GB 이상 | Qwen3.5-9B (가장 정확) |
+| 6 GB 안팎 · CPU 판 | Qwen3.5-4B 또는 gemma-4-E4B-it (빠름) |
+
+**2. 플러그인** — Autopsy › **Tools › Plugins › Downloaded › Add Plugins…** → `org-sllm-autopsy.nbm` → **Install**.
+
+**3. 첫 실행** — 케이스를 열고 **Tools › sLLM 브라우저 분석**. 처음 한 번 뜨는 창에서 **이 PC 에서 모델 실행** → 1의 폴더 →
+`✓ llama-server.exe 확인 · 모델 N개` 가 보이면 **OK**. 이후로는 창을 열기만 하면 됩니다.
+
+Ollama · LM Studio 를 이미 쓰고 있다면 엔진은 받지 않고, 3에서 **이미 실행 중인 서버에 연결**을 고릅니다.
+
+### 안 될 때
+
+| 증상 | 해결 |
+|---|---|
+| `이 폴더에 llama-server.exe 가 없습니다` | zip 을 푼 폴더가 한 단계 안쪽일 수 있습니다. `llama-server.exe` 가 바로 보이는 폴더를 고르세요 |
+| 모델을 고르면 바로 빨간 오류 · DLL 오류 (CUDA 판) | `nvidia-smi` 의 CUDA Version 이 13.0 미만이면 드라이버를 업데이트하거나 CPU 판을 쓰세요 |
+| `이 llama-server 버전이 이 모델 형식을 지원하지 않습니다` | 위 표의 모델을 쓰세요(새 구조의 모델은 새 llama.cpp 가 필요) |
+| `GPU 메모리가 모자랍니다` | 더 작은 모델, 또는 **⚙ 연결 설정 › 고급 설정**에서 GPU 레이어 수를 줄이세요 |
+| `이 데이터 소스에 웹 기록이 없습니다` | 데이터 소스에 **Recent Activity** 인제스트를 돌리세요 |
+| 메뉴에 sLLM 이 없음 | Tools › Plugins › Installed 에서 sLLM Browser Agent 가 켜져 있는지 확인하고 Autopsy 를 다시 켜세요 |
 
 ## 쓰기
 
@@ -66,3 +92,9 @@ RTX 3060 Ti 8 GB · llama.cpp b10635 · Q4_K_M, 시험 질문 6개 기준.
 
 설계: 집계는 코드가 하고 모델은 설명만 합니다. 질문에 날짜 · 사이트 · 은폐 어휘 · "전후" 가 있으면 코드가 근거를
 먼저 찾아 붙여, 작은 모델이 답을 지어내지 않게 합니다.
+
+엔진: 플러그인은 llama-server 를 별도 프로세스로 띄우고 HTTP(OpenAI 호환 API)로만 대화하므로, 엔진의 구현 언어와
+무관합니다. 순수 Java 추론 엔진(jlama · llama3.java 등)은 Java 21 이상이 필요해 Autopsy 4.22 에 든 Java 17 에서
+돌지 않고, GPU 를 쓰지 못해 느리며, 새 모델 구조 지원도 늦어 쓰지 않습니다.
+엔진 zip 은 llama.cpp b10635 Windows 빌드(MIT, `LICENSE-llama.cpp.txt`)에서 llama-server 에 필요한 파일만 담았고,
+CUDA 판에는 NVIDIA 재배포 허용 런타임(cudart · cuBLAS)이 들어 있습니다.

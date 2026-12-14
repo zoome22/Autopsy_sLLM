@@ -12,7 +12,7 @@ Autopsy 케이스의 웹 기록(방문 · 검색어 · 다운로드 · 북마크
 
 | | 할 일 |
 |---|---|
-| 1. 플러그인 | Autopsy 를 닫고 `.\install.ps1` (JDK 17+ 필요). 또는 `.nbm` 을 **Tools › Plugins › Downloaded › Add Plugins** |
+| 1. 플러그인 | [Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 `org-sllm-autopsy.nbm` 을 받아 Autopsy **Tools › Plugins › Downloaded › Add Plugins** 로 설치. 소스에서는 Autopsy 를 닫고 `.\install.ps1` (JDK 17+) |
 | 2. LLM | [llama.cpp 릴리스](https://github.com/ggml-org/llama.cpp/releases)의 Windows zip 을 풀고(NVIDIA 는 `cuda` 판과 `cudart`), 같은 폴더에 `.gguf` 모델을 둡니다 |
 | 3. 실행 | 케이스를 열고 **Tools › sLLM 브라우저 분석** → 처음 한 번 그 폴더를 고르면 끝 |
 

@@ -34,6 +34,18 @@ final class Connector {
     private Connector() {
     }
 
+    /** 엔진이 없으면 받는다. 사용자가 엔진 폴더를 직접 지정했으면 받지 않고 알린다. */
+    private static void ensureEngine(Consumer<String> progress) throws IOException {
+        if (SllmSettings.llamaServerExe().isFile()) {
+            return;
+        }
+        if (!SllmSettings.engineOverride().isEmpty()) {
+            throw new IOException("지정한 엔진 폴더에 " + SllmSettings.SERVER_EXE + " 가 없습니다: "
+                    + SllmSettings.engineOverride() + "\n→ '⚙ 연결 설정 › 고급 설정' 에서 엔진 폴더를 비우면 자동으로 받습니다.");
+        }
+        EngineInstaller.install(EngineInstaller.autoDir(), progress);
+    }
+
     /** @param reuse 이미 만든 클라이언트(설정이 그대로면 재사용). null 이면 새로 만든다. */
     static Connection connect(LlmClient reuse, Consumer<String> progress) throws IOException, InterruptedException {
         LlmClient client = reuse != null ? reuse : new LlmClient(SllmSettings.baseUrl(), SllmSettings.apiKey());
@@ -58,6 +70,7 @@ final class Connector {
                 }
             } else {
                 if (!up || !ServerLauncher.runningModel().equals(want)) {
+                    ensureEngine(progress);
                     progress.accept("모델 불러오는 중 (" + want + ")…");
                     ServerLauncher.start(want, progress);
                 }

@@ -31,8 +31,8 @@ import javax.swing.event.DocumentListener;
 import static org.sllm.autopsy.SllmSettings.*;
 
 /**
- * 연결 설정 창. 고를 것은 하나뿐이다 — 이 PC 에서 모델을 돌릴지(llama-server 폴더),
- * 이미 떠 있는 서버를 쓸지(주소). 나머지는 '고급 설정' 에 접어 둔다.
+ * 연결 설정 창. 고를 것은 하나뿐이다 — 이 PC 에서 모델을 돌릴지(모델 폴더),
+ * 이미 떠 있는 서버를 쓸지(주소). 엔진 폴더 등 나머지는 '고급 설정' 에 접어 둔다.
  */
 final class SettingsDialog {
 
@@ -41,39 +41,38 @@ final class SettingsDialog {
 
     /** 설정 창을 띄운다. 저장했으면 true. */
     static boolean show(Component parent) {
-        JRadioButton local = new JRadioButton("이 PC 에서 모델 실행  (llama.cpp — 권장)");
+        JRadioButton local = new JRadioButton("이 PC 에서 모델 실행  (권장)");
         JRadioButton remote = new JRadioButton("이미 실행 중인 서버에 연결  (Ollama · LM Studio · llama-server · vLLM …)");
         ButtonGroup g = new ButtonGroup();
         g.add(local);
         g.add(remote);
         (MODE_REMOTE.equals(mode()) ? remote : local).setSelected(true);
 
-        // --- 이 PC
-        JTextField serverDir = new JTextField(serverDir(), 34);
-        JTextField modelDir = new JTextField(prefs().get(KEY_MODEL_DIR, ""), 34);
+        // --- 이 PC: 모델 폴더만 고른다. 엔진은 처음 시작할 때 받는다(고급 설정에서 직접 지정 가능).
+        JTextField modelDir = new JTextField(modelDir(), 34);
+        JTextField engineDir = new JTextField(engineOverride(), 24);
         JLabel localCheck = new JLabel(" ");
         Runnable check = () -> {
-            File exe = new File(serverDir.getText().trim(), SERVER_EXE);
-            String md = modelDir.getText().trim().isEmpty() ? serverDir.getText().trim() : modelDir.getText().trim();
-            int n = modelsIn(new File(md)).size();
-            if (serverDir.getText().trim().isEmpty()) {
-                localCheck.setText("llama-server.exe 가 있는 폴더를 고르세요.");
-            } else if (!exe.isFile()) {
-                localCheck.setText("<html><font color='#b00020'>이 폴더에 llama-server.exe 가 없습니다.</font></html>");
+            String md = modelDir.getText().trim();
+            String ed = engineDir.getText().trim();
+            int n = md.isEmpty() ? 0 : modelsIn(new File(md)).size();
+            if (md.isEmpty()) {
+                localCheck.setText("모델 파일(.gguf)이 있는 폴더를 고르세요.");
             } else if (n == 0) {
-                localCheck.setText("<html><font color='#b00020'>모델 폴더에 .gguf 파일이 없습니다.</font></html>");
+                localCheck.setText("<html><font color='#b00020'>이 폴더에 .gguf 파일이 없습니다.</font></html>");
+            } else if (!ed.isEmpty() && !new File(ed, SERVER_EXE).isFile()) {
+                localCheck.setText("<html><font color='#b00020'>고급 설정의 엔진 폴더에 llama-server.exe 가 없습니다.</font></html>");
             } else {
-                localCheck.setText("<html><font color='#1b7f3b'>✓ llama-server.exe 확인 · 모델 " + n + "개</font></html>");
+                boolean ready = !ed.isEmpty() || new File(EngineInstaller.autoDir(), SERVER_EXE).isFile();
+                localCheck.setText("<html><font color='#1b7f3b'>✓ 모델 " + n + "개</font>"
+                        + (ready ? "" : " · 엔진은 처음 시작할 때 자동으로 받습니다(한 번만)") + "</html>");
             }
         };
         JPanel localPanel = form(
-                row("llama-server 폴더", serverDir, folderButton(serverDir, check)),
-                row("모델 폴더 (비우면 같은 폴더)", modelDir, folderButton(modelDir, check)),
-                note("llama.cpp 릴리스를 푼 폴더(llama-server.exe 가 있는 곳)를 고르세요. "
-                        + "모델은 창 위 '모델' 목록에서 고르며, 바꾸면 서버가 그 모델로 다시 뜹니다."),
+                row("모델 폴더", modelDir, folderButton(modelDir, check)),
                 localCheck);
-        onEdit(serverDir, check);
         onEdit(modelDir, check);
+        onEdit(engineDir, check);
         check.run();
 
         // --- 서버 연결
@@ -103,6 +102,7 @@ final class SettingsDialog {
         JSpinner maxRows = spinner(maxRowsPerType(), 1000, 5000000, 10000);
         JTextField prompt = new JTextField(promptFile(), 24);
         JPanel advanced = form(
+                row("엔진 폴더 (비우면 자동)", engineDir, folderButton(engineDir, check)),
                 row("포트 (이 PC 실행)", port, null),
                 row("컨텍스트 -c (이 PC 실행)", ctx, null),
                 row("GPU 레이어 -ngl (-1=자동)", ngl, null),
@@ -136,8 +136,14 @@ final class SettingsDialog {
             if (res != JOptionPane.OK_OPTION) {
                 return false;
             }
-            if (local.isSelected() && !new File(serverDir.getText().trim(), SERVER_EXE).isFile()) {
-                JOptionPane.showMessageDialog(parent, "llama-server 폴더에 llama-server.exe 가 없습니다.",
+            String md = modelDir.getText().trim();
+            String ed = engineDir.getText().trim();
+            if (local.isSelected() && (md.isEmpty() || modelsIn(new File(md)).isEmpty())) {
+                JOptionPane.showMessageDialog(parent, "모델 폴더에 .gguf 파일이 없습니다.", "sLLM", JOptionPane.WARNING_MESSAGE);
+                continue;
+            }
+            if (local.isSelected() && !ed.isEmpty() && !new File(ed, SERVER_EXE).isFile()) {
+                JOptionPane.showMessageDialog(parent, "엔진 폴더에 llama-server.exe 가 없습니다. 비우면 자동으로 받습니다.",
                         "sLLM", JOptionPane.WARNING_MESSAGE);
                 continue;
             }
@@ -149,7 +155,7 @@ final class SettingsDialog {
         }
         Preferences out = prefs();
         out.put(KEY_MODE, local.isSelected() ? MODE_LOCAL : MODE_REMOTE);
-        out.put(KEY_SERVER_DIR, serverDir.getText().trim());
+        out.put(KEY_SERVER_DIR, engineDir.getText().trim());
         out.put(KEY_MODEL_DIR, modelDir.getText().trim());
         out.put(KEY_URL, url.getText().trim());
         out.put(KEY_API_KEY, new String(key.getPassword()).trim());

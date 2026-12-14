@@ -34,7 +34,7 @@ final class SllmSettings {
     static final String KEY_PROMPT = "promptFile";
 
     static final String DEFAULT_URL = "http://127.0.0.1:8080";
-    static final String SERVER_EXE = "llama-server.exe";
+    static final String SERVER_EXE = EngineInstaller.SERVER_EXE;
 
     static final int DEFAULT_PORT = 8080;
     static final double DEFAULT_TEMPERATURE = 0.2;
@@ -59,17 +59,25 @@ final class SllmSettings {
         return MODE_LOCAL.equals(mode());
     }
 
-    static String serverDir() {
+    /** 사용자가 직접 지정한 엔진 폴더. "" 이면 자동(처음 실행 때 받는다). */
+    static String engineOverride() {
         return prefs().get(KEY_SERVER_DIR, "").trim();
+    }
+
+    /** 실제로 쓸 엔진 폴더. */
+    static String serverDir() {
+        String d = engineOverride();
+        return d.isEmpty() ? EngineInstaller.autoDir().getPath() : d;
     }
 
     static File llamaServerExe() {
         return new File(serverDir(), SERVER_EXE);
     }
 
+    /** 모델(.gguf) 폴더. 예전 설정(엔진 폴더에 모델을 함께 둠)과도 맞춘다. */
     static String modelDir() {
         String d = prefs().get(KEY_MODEL_DIR, "").trim();
-        return d.isEmpty() ? serverDir() : d;
+        return d.isEmpty() ? engineOverride() : d;
     }
 
     static String localModel() {
@@ -125,7 +133,7 @@ final class SllmSettings {
 
     /** 모델 폴더의 .gguf. */
     static List<String> localModels() {
-        return modelsIn(new File(modelDir()));
+        return modelDir().isEmpty() ? new ArrayList<>() : modelsIn(new File(modelDir()));
     }
 
     /** 고른 모델이 없을 때 쓸 모델: 가장 작은 파일(빨리 뜨고 GPU 메모리를 덜 쓴다). */
@@ -159,9 +167,10 @@ final class SllmSettings {
         return out;
     }
 
+    /** 시작할 수 있는지. local 은 모델만 있으면 된다(엔진은 없으면 받는다). */
     static boolean configured() {
         if (isLocal()) {
-            return llamaServerExe().isFile() && !localModels().isEmpty();
+            return !localModels().isEmpty();
         }
         return MODE_REMOTE.equals(mode());
     }

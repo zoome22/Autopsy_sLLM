@@ -52,6 +52,11 @@ public final class SelfTest {
         check("반복 아님", ChatAgent.repetitionCut("짧은 답") < 0);
         check("도구 미지원 모델용 기록은 user/assistant 가 번갈아 나옴", alternates());
 
+        // 엔진 자동 받기: nvidia-smi 출력에서 CUDA 버전 읽기
+        check("nvidia-smi CUDA 13.0 → 13", EngineInstaller.cudaMajor("| NVIDIA-SMI 580.88  Driver Version: 580.88  CUDA Version: 13.0 |") == 13);
+        check("새 드라이버 CUDA UMD 13.3 → 13", EngineInstaller.cudaMajor("| NVIDIA-SMI 610.88  KMD Version: 610.88  CUDA UMD Version: 13.3 |") == 13);
+        check("nvidia-smi 없음 → 0", EngineInstaller.cudaMajor("'nvidia-smi' is not recognized") == 0);
+
         // JSON
         Object back = MiniJson.parse(MiniJson.stringify(MiniJson.obj("a", "한글 \"따옴표\"\n", "n", 3, "b", true)));
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));

@@ -447,7 +447,7 @@ final class BrowsingDigest {
             for (DomainStat h : topHosts) {
                 o.append("  ").append(h.host).append("  ").append(h.visits).append("회");
                 if (h.first > 0) {
-                    o.append("  (").append(range(h.first, h.last)).append(')');
+                    o.append("  (처음 ").append(time(h.first)).append(" · 마지막 ").append(time(h.last)).append(')');
                 }
                 o.append('\n');
             }

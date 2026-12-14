@@ -144,7 +144,9 @@ final class BrowsingAnalysis {
             + "- [집계]의 기간·건수는 전체에 대한 값입니다. 특정 도메인의 값처럼 옮겨 쓰지 않습니다.\n"
             + "- 기록 삭제·은폐 같은 안티포렌식 정황을 물으면 get_findings 로 룰 엔진 결과를 확인하고, "
             + "각 항목의 '대안'(정상적으로 설명 가능한 사유)도 함께 전합니다.\n"
-            + "- 근거로 삼은 기록은 시각과 URL(또는 파일 경로)을 함께 인용합니다.\n"
+            + "- 근거로 삼은 기록은 시각과 URL(또는 파일 경로)을 함께 인용합니다. 시각은 자료에 적힌 24시간 형식"
+            + "(예: 22:20)을 그대로 옮기고 오전·오후로 바꾸지 않습니다.\n"
+            + "- [집계]와 이미 받은 도구 결과로 답할 수 없으면 추측하지 말고 도구를 불러 확인합니다.\n"
             + "- 이용자의 의도·성향·유죄 여부를 단정하지 않습니다. 추정은 추정이라고 밝힙니다.\n"
             + "- 자료에 없으면 없다고 답합니다. 도구 결과가 잘렸으면 조건을 좁혀 다시 조회합니다.\n"
             + "- 질문과 함께 코드가 미리 조회한 도구 결과가 붙어 있을 수 있습니다. 그것으로 부족하면 도구를 더 부릅니다.\n"
@@ -220,10 +222,62 @@ final class BrowsingAnalysis {
             out.add(new String[]{"host_activity", MiniJson.stringify(MiniJson.obj("host", h))});
         }
 
+        // 사이트 이름(쿠팡, coupang 등) — 자료에 있는 도메인만
+        for (String h : sitesNamedIn(q)) {
+            if (out.size() >= 4) {
+                break;
+            }
+            if (!hosts.contains(h)) {
+                out.add(new String[]{"host_activity", MiniJson.stringify(MiniJson.obj("host", h))});
+            }
+        }
+
         if (Q_FINDINGS.matcher(q).find()) {
             out.add(new String[]{"get_findings", "{}"});
         }
         return out;
+    }
+
+    /** 흔한 서비스의 한글 이름. 값은 도메인의 첫 이름표(coupang.com → coupang). */
+    private static final String[][] SITE_ALIASES = {
+        {"쿠팡", "coupang"}, {"네이버", "naver"}, {"구글", "google"}, {"유튜브", "youtube"},
+        {"깃허브", "github"}, {"메가", "mega"}, {"카카오", "kakao"},
+        {"페이스북", "facebook"}, {"인스타그램", "instagram"}, {"트위터", "twitter"}, {"텔레그램", "telegram"},
+        {"드롭박스", "dropbox"}, {"원드라이브", "onedrive"}, {"구글 드라이브", "drive.google"},
+        {"디스코드", "discord"}, {"넷플릭스", "netflix"}, {"아마존", "amazon"}, {"지메일", "mail.google"},
+        {"토렌트", "torrent"}, {"위키", "wikipedia"}, {"챗지피티", "chatgpt"}, {"슬랙", "slack"},
+    };
+
+    /** 질문에 이름이 나온 사이트 중 자료에 있는 도메인(방문 많은 순, 최대 3개). */
+    private List<String> sitesNamedIn(String q) {
+        Set<String> labels = new LinkedHashSet<>();
+        for (String[] a : SITE_ALIASES) {
+            if (q.contains(a[0])) {
+                labels.add(a[1]);
+            }
+        }
+        Map<String, Integer> visits = new java.util.HashMap<>();
+        for (WebRecord r : records) {
+            if (!r.host.isEmpty()) {
+                visits.merge(r.host, r.kind == WebRecord.Kind.HISTORY ? 1 : 0, Integer::sum);
+            }
+        }
+        List<String> out = new ArrayList<>();
+        for (String host : visits.keySet()) {
+            String[] parts = host.split("\\.");
+            String label = parts.length >= 2 ? parts[parts.length - 2] : host;
+            boolean named = label.length() >= 4 && q.contains(label);
+            for (String l : labels) {
+                named |= l.contains(".") ? host.startsWith(l) : label.equals(l);
+            }
+            if (named) {
+                out.add(host);
+            }
+        }
+        // 같은 사이트의 하위 도메인이 여럿이면 등록 도메인 하나로 묶는다(host_activity 가 하위까지 센다)
+        out.removeIf(h -> out.stream().anyMatch(o -> !o.equals(h) && h.endsWith("." + o)));
+        out.sort((x, y) -> Integer.compare(visits.get(y), visits.get(x)));
+        return out.size() > 3 ? out.subList(0, 3) : out;
     }
 
     /** "3월 11일" 의 연도: 그 날짜에 기록이 있는 해, 없으면 마지막 기록의 해. */
@@ -494,9 +548,11 @@ final class BrowsingAnalysis {
                 s[2] = Math.max(s[2], r.time);
             }
             Set<String> sm = samples.computeIfAbsent(r.kind, k -> new LinkedHashSet<>());
-            String sample = r.text.isEmpty() ? r.url : r.text;
+            // 예시에는 제목 · 검색어 · 파일 경로와 함께 URL 도 싣는다(주소를 묻는 질문이 많다)
+            String sample = r.text.isEmpty() ? r.url
+                    : r.url.isEmpty() || r.kind == WebRecord.Kind.COOKIE ? r.text : r.text + " | " + r.url;
             if (!sample.isEmpty() && sm.size() < 8) {
-                sm.add(clip(sample, 120));
+                sm.add(clip(sample, 200));
             }
         }
         if (stat.isEmpty()) {

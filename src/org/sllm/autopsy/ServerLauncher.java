@@ -19,10 +19,16 @@ import java.util.function.Consumer;
 final class ServerLauncher {
 
     private static Process process;
+    private static String model = ""; // 띄운 모델 파일 이름
     private static final Deque<String> TAIL = new ArrayDeque<>();
     private static boolean hookInstalled;
 
     private ServerLauncher() {
+    }
+
+    /** 이 창이 띄운 서버의 모델 파일 이름. 없으면 "". */
+    static synchronized String runningModel() {
+        return isRunning() ? model : "";
     }
 
     static synchronized boolean isRunning() {
@@ -34,23 +40,21 @@ final class ServerLauncher {
         return String.join("\n", l.subList(Math.max(0, l.size() - n), l.size()));
     }
 
-    /** 실행하고 /health 가 200 이 될 때까지 기다린다(모델 적재 시간). */
-    static void start(Consumer<String> progress) throws IOException, InterruptedException {
+    /** modelFile 로 실행하고 /health 가 200 이 될 때까지 기다린다(모델 적재 시간). */
+    static void start(String modelFile, Consumer<String> progress) throws IOException, InterruptedException {
+        stop();
         synchronized (ServerLauncher.class) {
-            if (isRunning()) {
-                throw new IOException("이미 이 창에서 띄운 서버가 실행 중입니다");
-            }
-            File exe = new File(SllmSettings.llamaServerPath());
+            File exe = SllmSettings.llamaServerExe();
             List<String> cmd = new ArrayList<>();
             cmd.add(exe.getAbsolutePath());
             cmd.add("-m");
-            cmd.add(SllmSettings.ggufPath());
+            cmd.add(new File(SllmSettings.modelDir(), modelFile).getAbsolutePath());
             cmd.add("-c");
             cmd.add(String.valueOf(SllmSettings.contextSize()));
             cmd.add("--host");
             cmd.add("127.0.0.1");
             cmd.add("--port");
-            cmd.add(String.valueOf(SllmSettings.port()));
+            cmd.add(String.valueOf(SllmSettings.localPort()));
             cmd.add("--jinja");
             if (SllmSettings.gpuLayers() >= 0) {
                 cmd.add("-ngl");
@@ -66,6 +70,7 @@ final class ServerLauncher {
             pb.redirectErrorStream(true);
             TAIL.clear();
             process = pb.start();
+            model = modelFile;
             Process p = process;
             Thread reader = new Thread(() -> drain(p), "sllm-llama-server-log");
             reader.setDaemon(true);
@@ -75,18 +80,18 @@ final class ServerLauncher {
                 hookInstalled = true;
             }
         }
-        LlmClient probe = new LlmClient("http://127.0.0.1:" + SllmSettings.port(), "");
+        LlmClient probe = new LlmClient("http://127.0.0.1:" + SllmSettings.localPort(), "");
         long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10);
         int dots = 0;
         while (System.currentTimeMillis() < deadline) {
             if (!isRunning()) {
-                throw new IOException("llama-server 가 종료되었습니다:\n" + tail(12));
+                throw new IOException("llama-server 가 모델을 띄우지 못하고 종료했습니다. 마지막 로그:\n" + tail(12));
             }
             int code = probe.health();
             if (code == 200) {
                 return;
             }
-            progress.accept("llama-server 모델 적재 중" + ".".repeat(1 + dots++ % 3));
+            progress.accept("모델 불러오는 중 (" + modelFile + ")" + ".".repeat(1 + dots++ % 3));
             Thread.sleep(1000);
         }
         stop();

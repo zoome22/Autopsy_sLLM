@@ -1,5 +1,6 @@
 package org.sllm.autopsy;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -57,7 +58,7 @@ final class Connector {
             String want = models.contains(SllmSettings.localModel()) ? SllmSettings.localModel()
                     : SllmSettings.defaultLocalModel(models);
             boolean up = client.health() == 200;
-            if (up && !ServerLauncher.isRunning()) {
+            if (up && !ServerLauncher.CHAT.isRunning()) {
                 // 같은 포트에 사용자가 직접 띄운 서버가 있다 — 그대로 쓴다
                 List<String> served = client.listModels();
                 model = served.isEmpty() ? "" : served.get(0);
@@ -69,10 +70,10 @@ final class Connector {
                     models.add(0, model);
                 }
             } else {
-                if (!up || !ServerLauncher.runningModel().equals(want)) {
+                if (!up || !ServerLauncher.CHAT.runningModel().equals(want)) {
                     ensureEngine(progress);
                     progress.accept("모델 불러오는 중 (" + want + ")…");
-                    ServerLauncher.start(want, progress);
+                    ServerLauncher.CHAT.start(new File(SllmSettings.modelDir(), want), progress);
                 }
                 model = want;
             }

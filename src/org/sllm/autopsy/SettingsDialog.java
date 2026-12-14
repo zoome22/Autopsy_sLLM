@@ -101,6 +101,7 @@ final class SettingsDialog {
         JSpinner temp = new JSpinner(new SpinnerNumberModel(temperature(), 0.0, 2.0, 0.1));
         JSpinner maxRows = spinner(maxRowsPerType(), 1000, 5000000, 10000);
         JTextField prompt = new JTextField(promptFile(), 24);
+        JCheckBox semantic = new JCheckBox("의미 검색 (이 PC 실행 · 처음 한 번 임베딩 모델 639 MB 받음)", semanticSearch());
         JPanel advanced = form(
                 row("엔진 폴더 (비우면 자동)", engineDir, folderButton(engineDir, check)),
                 row("포트 (이 PC 실행)", port, null),
@@ -110,6 +111,7 @@ final class SettingsDialog {
                 row("temperature", temp, null),
                 row("아티팩트 종류별 최대 행", maxRows, null),
                 row("지시문 파일 (.txt)", prompt, null),
+                semantic,
                 note("지시문 파일에는 {inventory} · {zone} · {digest} 자리표시자를 쓸 수 있습니다."));
         advanced.setVisible(false);
         JCheckBox showAdvanced = new JCheckBox("고급 설정");
@@ -166,6 +168,7 @@ final class SettingsDialog {
         out.putDouble(KEY_TEMP, ((Number) temp.getValue()).doubleValue());
         out.putInt(KEY_MAX_ROWS, ((Number) maxRows.getValue()).intValue());
         out.put(KEY_PROMPT, prompt.getText().trim());
+        out.putBoolean(KEY_SEMANTIC, semantic.isSelected());
         return true;
     }
 

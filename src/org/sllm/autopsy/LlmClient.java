@@ -149,6 +149,55 @@ final class LlmClient {
         cancelled = false;
     }
 
+    /** /v1/embeddings: texts 와 같은 순서의 벡터. */
+    @SuppressWarnings("unchecked")
+    float[][] embed(List<String> texts) throws IOException {
+        HttpURLConnection c = open("/v1/embeddings", "POST", 600_000);
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        try {
+            try (OutputStream out = c.getOutputStream()) {
+                out.write(MiniJson.stringify(MiniJson.obj("input", new ArrayList<Object>(texts)))
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            if (code / 100 != 2) {
+                throw new IOException("HTTP " + code + ": " + BrowsingAnalysis.clip(readAll(c.getErrorStream()), 300));
+            }
+            Object v = MiniJson.parse(readAll(c.getInputStream()));
+            float[][] out = new float[texts.size()][];
+            Object data = v instanceof Map ? ((Map<String, Object>) v).get("data") : null;
+            if (data instanceof List) {
+                int i = 0;
+                for (Object o : (List<Object>) data) {
+                    if (!(o instanceof Map)) {
+                        continue;
+                    }
+                    Map<String, Object> m = (Map<String, Object>) o;
+                    int idx = m.get("index") instanceof Number ? ((Number) m.get("index")).intValue() : i;
+                    Object e = m.get("embedding");
+                    if (e instanceof List && idx >= 0 && idx < out.length) {
+                        List<Object> l = (List<Object>) e;
+                        float[] f = new float[l.size()];
+                        for (int k = 0; k < f.length; k++) {
+                            f[k] = ((Number) l.get(k)).floatValue();
+                        }
+                        out[idx] = f;
+                    }
+                    i++;
+                }
+            }
+            for (float[] f : out) {
+                if (f == null) {
+                    throw new IOException("임베딩 응답에 빠진 항목이 있습니다");
+                }
+            }
+            return out;
+        } finally {
+            c.disconnect();
+        }
+    }
+
     /**
      * /v1/chat/completions 스트리밍 호출. data: 줄마다 파싱한 청크를 넘긴다.
      * 취소되면 조용히 돌아온다(호출자가 isCancelled() 로 확인).

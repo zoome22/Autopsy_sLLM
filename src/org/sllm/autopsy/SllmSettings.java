@@ -32,6 +32,7 @@ final class SllmSettings {
     static final String KEY_EXTRA = "extraArgs";
     static final String KEY_MAX_ROWS = "maxRowsPerType";
     static final String KEY_PROMPT = "promptFile";
+    static final String KEY_SEMANTIC = "semanticSearch";
 
     static final String DEFAULT_URL = "http://127.0.0.1:8080";
     static final String SERVER_EXE = EngineInstaller.SERVER_EXE;
@@ -127,6 +128,11 @@ final class SllmSettings {
         return prefs().getInt(KEY_MAX_ROWS, DEFAULT_MAX_ROWS);
     }
 
+    /** 의미 검색(임베딩 모델을 받아 기록을 색인). 이 PC 실행일 때만. */
+    static boolean semanticSearch() {
+        return prefs().getBoolean(KEY_SEMANTIC, true);
+    }
+
     static String promptFile() {
         return prefs().get(KEY_PROMPT, "").trim();
     }
@@ -150,7 +156,7 @@ final class SllmSettings {
         return best;
     }
 
-    /** 폴더의 .gguf 파일 이름(이름순). 비전 투영 파일 mmproj 는 뺀다. */
+    /** 폴더의 .gguf 파일 이름(이름순). 비전 투영(mmproj) · 임베딩 모델은 대화에 못 쓰므로 뺀다. */
     static List<String> modelsIn(File dir) {
         List<String> out = new ArrayList<>();
         File[] files = dir.listFiles();
@@ -160,7 +166,7 @@ final class SllmSettings {
         Arrays.sort(files);
         for (File f : files) {
             String n = f.getName().toLowerCase(Locale.ROOT);
-            if (f.isFile() && n.endsWith(".gguf") && !n.contains("mmproj")) {
+            if (f.isFile() && n.endsWith(".gguf") && !n.contains("mmproj") && !n.contains("embedding")) {
                 out.add(f.getName());
             }
         }

@@ -23,7 +23,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * 모델을 돌릴 엔진(llama.cpp 의 llama-server)을 처음 한 번 받아 Autopsy 사용자 폴더에 푼다.
+ * 처음 한 번 받는 것들: 모델을 돌릴 엔진(llama.cpp 의 llama-server)과 의미 검색용 임베딩 모델.
+ * 엔진은 Autopsy 사용자 폴더에 푼다.
  * NVIDIA GPU(CUDA 13 이상 드라이버)면 CUDA 판, 아니면 CPU 판. 받은 파일은 SHA-256 으로 확인한다.
  * 엔진 zip 은 이 저장소의 릴리스에 올려 둔 것이다(llama.cpp b10635 에서 llama-server 에 필요한 파일만).
  */
@@ -51,7 +52,38 @@ final class EngineInstaller {
         }
     }
 
+    /** 의미 검색용 임베딩 모델(Qwen 공식 GGUF). 모델 폴더에 같은 이름의 파일이 있으면 그것을 쓴다. */
+    static final String EMBED_MODEL = "Qwen3-Embedding-0.6B-Q8_0.gguf";
+    private static final String EMBED_URL =
+            "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/" + EMBED_MODEL;
+    private static final String EMBED_SHA256 = "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439";
+    private static final long EMBED_SIZE = 639_150_592L;
+
     private EngineInstaller() {
+    }
+
+    /** 임베딩 모델 파일. 모델 폴더 → 자동 폴더 순으로 찾고, 없으면 받는다. */
+    static File embeddingModel(String modelDir, Consumer<String> progress) throws IOException {
+        String md = modelDir == null ? "" : modelDir;
+        if (!md.isEmpty() && new File(md, EMBED_MODEL).isFile()) {
+            return new File(md, EMBED_MODEL);
+        }
+        File f = new File(autoDir().getParentFile(), "models" + File.separator + EMBED_MODEL);
+        if (f.isFile()) {
+            return f;
+        }
+        Files.createDirectories(f.getParentFile().toPath());
+        File part = new File(f.getPath() + ".part");
+        try {
+            download(EMBED_URL, part, EMBED_SHA256, EMBED_SIZE, "의미 검색 모델 받는 중 (처음 한 번)", progress);
+            Files.move(part.toPath(), f.toPath(), StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException ex) {
+            throw new IOException("의미 검색 모델을 받지 못했습니다 (" + ex.getMessage() + ").\n"
+                    + "→ 인터넷이 없는 PC 라면 " + EMBED_URL + " 를 받아 모델 폴더에 넣으세요.", ex);
+        } finally {
+            Files.deleteIfExists(part.toPath());
+        }
+        return f;
     }
 
     /** 자동으로 받은 엔진을 둘 폴더: Autopsy 사용자 폴더 아래. */
@@ -97,7 +129,8 @@ final class EngineInstaller {
         Files.createDirectories(parent.toPath());
         File zip = new File(parent, v.file + ".part");
         try {
-            download(BASE_URL + v.file, zip, v, progress);
+            download(BASE_URL + v.file, zip, v.sha256, v.size,
+                    "엔진 받는 중 (" + (v == Variant.CUDA ? "GPU 용" : "CPU 용") + ", 처음 한 번)", progress);
             progress.accept("엔진 푸는 중…");
             File tmp = new File(parent, dir.getName() + ".tmp");
             deleteTree(tmp);
@@ -116,7 +149,8 @@ final class EngineInstaller {
         }
     }
 
-    private static void download(String url, File to, Variant v, Consumer<String> progress) throws IOException {
+    private static void download(String url, File to, String sha256, long size, String label,
+            Consumer<String> progress) throws IOException {
         HttpURLConnection c = (HttpURLConnection) URI.create(url).toURL().openConnection();
         c.setConnectTimeout(15_000);
         c.setReadTimeout(60_000);
@@ -127,7 +161,6 @@ final class EngineInstaller {
         MessageDigest sha = sha256();
         long done = 0;
         long lastShown = -1;
-        String kind = v == Variant.CUDA ? "GPU 용" : "CPU 용";
         try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(to)) {
             byte[] buf = new byte[1 << 16];
             int n;
@@ -138,14 +171,13 @@ final class EngineInstaller {
                 long mb = done >> 20;
                 if (mb != lastShown) {
                     lastShown = mb;
-                    progress.accept(String.format(Locale.ROOT, "엔진 받는 중 (%s, 처음 한 번) %d / %d MB",
-                            kind, mb, v.size >> 20));
+                    progress.accept(String.format(Locale.ROOT, "%s %d / %d MB", label, mb, size >> 20));
                 }
             }
         } finally {
             c.disconnect();
         }
-        if (!hex(sha.digest()).equalsIgnoreCase(v.sha256)) {
+        if (!hex(sha.digest()).equalsIgnoreCase(sha256)) {
             throw new IOException("받은 파일이 손상되었습니다(체크섬 불일치)");
         }
     }

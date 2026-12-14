@@ -14,57 +14,86 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
- * llama.cpp 의 llama-server.exe 를 Autopsy 안에서 직접 띄운다. 한 번에 하나만
- * 관리하며, Autopsy 가 끝나면 함께 끝낸다. 서버를 따로 띄워 쓰면 필요 없다.
+ * llama.cpp 의 llama-server.exe 를 Autopsy 안에서 직접 띄운다. 대화용({@link #CHAT})과
+ * 의미 검색용 임베딩({@link #EMBED}) 두 개를 각각 하나씩 관리하며, Autopsy 가 끝나면 함께 끝낸다.
  */
 final class ServerLauncher {
 
-    private static Process process;
-    private static String model = ""; // 띄운 모델 파일 이름
-    private static final Deque<String> TAIL = new ArrayDeque<>();
+    /** 대화 모델. 포트는 설정의 포트. */
+    static final ServerLauncher CHAT = new ServerLauncher(false);
+    /** 임베딩 모델. 포트는 설정의 포트 + 1. */
+    static final ServerLauncher EMBED = new ServerLauncher(true);
+
     private static final int TAIL_LINES = 60;
     private static final long LOAD_TIMEOUT_MIN = 10;
     private static boolean hookInstalled;
 
-    private ServerLauncher() {
+    private final boolean embedding;
+    private Process process;
+    private String model = ""; // 띄운 모델 파일 이름
+    private final Deque<String> tail = new ArrayDeque<>();
+
+    private ServerLauncher(boolean embedding) {
+        this.embedding = embedding;
+    }
+
+    int port() {
+        return SllmSettings.localPort() + (embedding ? 1 : 0);
     }
 
     /** 이 창이 띄운 서버의 모델 파일 이름. 없으면 "". */
-    static synchronized String runningModel() {
+    synchronized String runningModel() {
         return isRunning() ? model : "";
     }
 
-    static synchronized boolean isRunning() {
+    synchronized boolean isRunning() {
         return process != null && process.isAlive();
     }
 
-    static synchronized String tail(int n) {
-        List<String> l = new ArrayList<>(TAIL);
+    synchronized String tail(int n) {
+        List<String> l = new ArrayList<>(tail);
         return String.join("\n", l.subList(Math.max(0, l.size() - n), l.size()));
     }
 
-    /** modelFile 로 실행하고 /health 가 200 이 될 때까지 기다린다(모델 적재 시간). */
-    static void start(String modelFile, Consumer<String> progress) throws IOException, InterruptedException {
+    /** 두 서버 모두 끈다. */
+    static void stopAll() {
+        EMBED.stop();
+        CHAT.stop();
+    }
+
+    /** model 로 실행하고 /health 가 200 이 될 때까지 기다린다(모델 적재 시간). */
+    void start(File modelPath, Consumer<String> progress) throws IOException, InterruptedException {
+        start(modelPath, progress, false);
+    }
+
+    /** cpuOnly 면 GPU 를 쓰지 않는다(색인을 마친 임베딩 서버가 대화 모델에 GPU 메모리를 양보할 때). */
+    void start(File modelPath, Consumer<String> progress, boolean cpuOnly) throws IOException, InterruptedException {
+        String modelFile = modelPath.getName();
         stop();
-        synchronized (ServerLauncher.class) {
+        synchronized (this) {
             File exe = SllmSettings.llamaServerExe();
-            List<String> cmd = command(exe, modelFile);
+            List<String> cmd = command(exe, modelPath);
+            if (cpuOnly) {
+                cmd.addAll(List.of("-ngl", "0"));
+            }
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(exe.getParentFile()); // 옆의 ggml · CUDA DLL 을 찾도록
             pb.redirectErrorStream(true);
-            TAIL.clear();
+            tail.clear();
             process = pb.start();
             model = modelFile;
             Process p = process;
             Thread reader = new Thread(() -> drain(p), "sllm-llama-server-log");
             reader.setDaemon(true);
             reader.start();
-            if (!hookInstalled) {
-                Runtime.getRuntime().addShutdownHook(new Thread(ServerLauncher::stop));
-                hookInstalled = true;
+            synchronized (ServerLauncher.class) {
+                if (!hookInstalled) {
+                    Runtime.getRuntime().addShutdownHook(new Thread(ServerLauncher::stopAll));
+                    hookInstalled = true;
+                }
             }
         }
-        LlmClient probe = new LlmClient("http://127.0.0.1:" + SllmSettings.localPort(), "");
+        LlmClient probe = new LlmClient("http://127.0.0.1:" + port(), "");
         long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(LOAD_TIMEOUT_MIN);
         int dots = 0;
         while (System.currentTimeMillis() < deadline) {
@@ -77,7 +106,8 @@ final class ServerLauncher {
             if (code == 200) {
                 return;
             }
-            progress.accept("모델 불러오는 중 (" + modelFile + ")" + ".".repeat(1 + dots++ % 3));
+            progress.accept((embedding ? "의미 검색 모델 불러오는 중" : "모델 불러오는 중 (" + modelFile + ")")
+                    + ".".repeat(1 + dots++ % 3));
             Thread.sleep(1000);
         }
         stop();
@@ -85,13 +115,19 @@ final class ServerLauncher {
     }
 
     /** llama-server 명령줄. 이 PC 에서만 받도록 127.0.0.1 에 묶는다. */
-    private static List<String> command(File exe, String modelFile) {
+    private List<String> command(File exe, File modelPath) {
         List<String> cmd = new ArrayList<>(List.of(
                 exe.getAbsolutePath(),
-                "-m", new File(SllmSettings.modelDir(), modelFile).getAbsolutePath(),
-                "-c", String.valueOf(SllmSettings.contextSize()),
+                "-m", modelPath.getAbsolutePath(),
                 "--host", "127.0.0.1",
-                "--port", String.valueOf(SllmSettings.localPort()),
+                "--port", String.valueOf(port())));
+        if (embedding) {
+            // 짧은 글(제목 · 검색어, 최대 200자) 16개씩 동시에. 슬롯당 512 토큰, KV 는 8비트로 메모리를 줄인다
+            cmd.addAll(List.of("--embeddings", "--pooling", "last", "-c", "8192", "-np", "16",
+                    "-ub", "1024", "-b", "4096", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"));
+            return cmd;
+        }
+        cmd.addAll(List.of("-c", String.valueOf(SllmSettings.contextSize()),
                 "--jinja")); // 모델의 채팅 템플릿(도구 호출 포함)을 쓴다
         if (SllmSettings.gpuLayers() >= 0) {
             cmd.add("-ngl");
@@ -105,14 +141,14 @@ final class ServerLauncher {
         return cmd;
     }
 
-    private static void drain(Process p) {
+    private void drain(Process p) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = r.readLine()) != null) {
-                synchronized (ServerLauncher.class) {
-                    TAIL.addLast(line.replaceAll("\u001B\\[[0-9;]*m", ""));
-                    while (TAIL.size() > TAIL_LINES) {
-                        TAIL.removeFirst();
+                synchronized (this) {
+                    tail.addLast(line.replaceAll("\u001B\\[[0-9;]*m", ""));
+                    while (tail.size() > TAIL_LINES) {
+                        tail.removeFirst();
                     }
                 }
             }
@@ -121,9 +157,9 @@ final class ServerLauncher {
         }
     }
 
-    static void stop() {
+    void stop() {
         Process p;
-        synchronized (ServerLauncher.class) {
+        synchronized (this) {
             p = process;
             process = null;
         }

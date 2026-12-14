@@ -53,6 +53,8 @@ final class BrowsingAnalysis {
     final BrowsingDigest digest;
     final List<Finding> findings = new ArrayList<>();
     final List<String> limits = new ArrayList<>();
+    /** 의미 검색 색인. 이 PC 실행에서 색인을 만들기 시작하면 붙는다(null 이면 도구도 없음). */
+    volatile SemanticIndex semantic;
     private final ZoneId zone;
 
     BrowsingAnalysis(List<WebRecord> input, ZoneId zone) {
@@ -146,6 +148,9 @@ final class BrowsingAnalysis {
             + "search_records 에 time_from·time_to 를 주어(artifact 는 any) 조회한 뒤 답합니다. "
             + "특정 사이트는 host_activity, 검색어·파일명은 search_records 의 keyword 로 확인합니다.\n"
             + "- [집계]의 기간·건수는 전체에 대한 값입니다. 특정 도메인의 값처럼 옮겨 쓰지 않습니다.\n"
+            + "- 주제로 묻는데(예: 구직, 도박, 가상화폐) 정확한 키워드·사이트를 모르면 semantic_search 로 뜻이 가까운 "
+            + "기록을 찾습니다(도구가 있을 때). 그 결과는 후보일 뿐 전부가 아니므로 건수·시각은 search_records·host_activity 로 "
+            + "확인하고, 없다고 단정하지 않습니다.\n"
             + "- 기록 삭제·은폐 같은 안티포렌식 정황을 물으면 get_findings 로 룰 엔진 결과를 확인하고, "
             + "각 항목의 '대안'(정상적으로 설명 가능한 사유)도 함께 전합니다.\n"
             + "- 근거로 삼은 기록은 시각과 URL(또는 파일 경로)을 함께 인용합니다. 시각은 자료에 적힌 24시간 형식"
@@ -174,6 +179,9 @@ final class BrowsingAnalysis {
             "(?<![\\w@.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,})(?![\\w-])", Pattern.CASE_INSENSITIVE);
     private static final Pattern Q_FINDINGS = Pattern.compile(
             "삭제|지웠|지운|은폐|숨기|숨긴|안티\\s*포렌식|흔적|정황|의심|수상|위장|시크릿|비밀\\s*모드|인코그니토");
+    /** 전체 개요 · 인사처럼 의미 검색이 도움이 안 되는 질문. */
+    private static final Pattern Q_OVERVIEW = Pattern.compile(
+            "요약|정리\\s*해|전체|통계|가장|많이|순위|몇\\s*건|몇\\s*번|안녕|고마|감사");
     private static final Pattern Q_AROUND = Pattern.compile("전후|앞뒤|전에|후에|이전|이후|직전|직후|다음에|그\\s*다음|그러고|하고\\s*나서");
 
     /**
@@ -255,6 +263,13 @@ final class BrowsingAnalysis {
 
         if (Q_FINDINGS.matcher(q).find()) {
             out.add(new String[]{"get_findings", "{}"});
+        }
+
+        // 날짜 · 사이트 · 은폐 어휘가 없는 주제 질문("구직 활동 했어?") — 뜻이 가까운 기록을 먼저 찾는다
+        SemanticIndex sem = semantic;
+        if (out.isEmpty() && sem != null && sem.ready() && question.trim().length() >= 4
+                && !Q_OVERVIEW.matcher(q).find()) {
+            out.add(new String[]{"semantic_search", MiniJson.stringify(MiniJson.obj("query", question.trim()))});
         }
         return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;
     }
@@ -366,7 +381,7 @@ final class BrowsingAnalysis {
 
     List<Object> toolDefinitions() {
         List<Object> kinds = MiniJson.arr("any", "history", "search", "download", "cookie", "bookmark", "cache");
-        return MiniJson.arr(
+        List<Object> tools = MiniJson.arr(
                 tool("search_records",
                         "Search browser artifact rows (visits, search queries, downloads, cookies, bookmarks). "
                         + "Use it to verify specific sites, keywords, file downloads or time ranges before answering. "
@@ -396,6 +411,22 @@ final class BrowsingAnalysis {
                         "Return the deterministic anti-forensic rule engine report (cleaner tools, cross-artifact mismatches, "
                         + "long inactivity gaps) with the alternative benign explanation of each finding.",
                         MiniJson.obj(), MiniJson.arr()));
+        if (semantic != null) {
+            tools.add(tool("semantic_search",
+                    "Find browsing records whose meaning is close to a topic or question, even when they share no "
+                    + "keyword (e.g. 'job hunting' finds jobkorea.co.kr, 'file wiping tools' finds CCleaner). "
+                    + "Covers visits, search queries, downloads and bookmarks. Returns candidates ranked by similarity, "
+                    + "not a complete list: confirm counts and times with search_records or host_activity.",
+                    MiniJson.obj(
+                            "query", MiniJson.obj("type", "string", "description",
+                                    "Topic or question in natural language, any language."),
+                            "artifact", MiniJson.obj("type", "string",
+                                    "enum", MiniJson.arr("any", "history", "search", "download", "bookmark"),
+                                    "description", "Artifact type. Default any."),
+                            "limit", MiniJson.obj("type", "integer", "description", "Candidates to return, 1-30. Default 15.")),
+                    MiniJson.arr("query")));
+        }
+        return tools;
     }
 
     private static Map<String, Object> tool(String name, String desc, Map<String, Object> props, List<Object> required) {
@@ -423,6 +454,8 @@ final class BrowsingAnalysis {
                 return hostActivity(args);
             case "get_findings":
                 return clip(report() + "\n" + digest.detectionMaterial(), TOOL_RESULT_LIMIT);
+            case "semantic_search":
+                return semanticSearch(args);
             default:
                 return "Error: unknown tool '" + name + "'.";
         }
@@ -564,6 +597,76 @@ final class BrowsingAnalysis {
             o.append(" | ").append(clip(r.extra, 80));
         }
         return o.append('\n').toString();
+    }
+
+    private String semanticSearch(Map<String, Object> args) {
+        SemanticIndex sem = semantic;
+        if (sem == null) {
+            return "Error: 의미 검색을 쓸 수 없습니다. search_records 의 keyword 로 찾으세요.";
+        }
+        if (!sem.ready()) {
+            return "의미 색인을 만드는 중입니다(" + sem.progressText() + "). 지금은 search_records 의 keyword 로 찾으세요.";
+        }
+        String query = str(args, "query");
+        if (query.isEmpty()) {
+            return "Error: query 를 주세요.";
+        }
+        WebRecord.Kind kind = WebRecord.Kind.fromKey(str(args, "artifact").toLowerCase(Locale.ROOT));
+        int limit = 15;
+        if (args.get("limit") instanceof Number) {
+            limit = ((Number) args.get("limit")).intValue();
+        }
+        limit = Math.max(1, Math.min(30, limit));
+        List<SemanticIndex.Hit> hits;
+        try {
+            hits = sem.search(query, kind, limit);
+        } catch (java.io.IOException ex) {
+            return "Error: 의미 검색 실패(" + ex.getMessage() + "). search_records 로 찾으세요.";
+        }
+        StringBuilder o = new StringBuilder("의미 검색 \"").append(clip(query, 60)).append("\" — 뜻이 가까운 기록 ")
+                .append(hits.size()).append("종. 비슷한 것 위주의 후보이며 전부가 아닙니다. "
+                        + "건수·시각은 search_records·host_activity 로 확인하세요.\n");
+        int n = 0;
+        for (SemanticIndex.Hit h : hits) {
+            int[] rs = sem.rows(h.doc);
+            WebRecord r = records.get(rs[0]);
+            long first = 0;
+            long last = 0;
+            for (int i : rs) {
+                long t = records.get(i).time;
+                if (t > 0) {
+                    first = first == 0 ? t : Math.min(first, t);
+                    last = Math.max(last, t);
+                }
+            }
+            StringBuilder line = new StringBuilder();
+            line.append(++n).append(". (").append(String.format(Locale.ROOT, "%.2f", h.score)).append(") [")
+                    .append(r.kind.key).append("] ").append(rs.length).append("건");
+            if (first > 0) {
+                line.append(' ').append(digest.time(first));
+                if (last != first) {
+                    line.append(" ~ ").append(digest.time(last));
+                }
+            }
+            if (!r.host.isEmpty()) {
+                line.append(" | ").append(r.host);
+            }
+            if (!r.text.isEmpty()) {
+                line.append(" | ").append(clip(r.text, 100));
+            }
+            if (!r.url.isEmpty()) {
+                line.append(" | ").append(clip(r.url, 140));
+            }
+            line.append('\n');
+            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
+                break;
+            }
+            o.append(line);
+        }
+        if (hits.isEmpty()) {
+            o.append("뜻이 가까운 기록을 찾지 못했습니다. 키워드로 search_records 를 써 보세요.\n");
+        }
+        return o.toString();
     }
 
     private String hostActivity(Map<String, Object> args) {

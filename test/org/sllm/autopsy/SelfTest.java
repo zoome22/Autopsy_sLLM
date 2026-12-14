@@ -61,6 +61,8 @@ public final class SelfTest {
         Object back = MiniJson.parse(MiniJson.stringify(MiniJson.obj("a", "한글 \"따옴표\"\n", "n", 3, "b", true)));
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));
 
+        semantic(a);
+
         if (args.length > 0 && !args[0].isEmpty()) {
             live(a, args[0]);
         }
@@ -140,6 +142,69 @@ public final class SelfTest {
             }
         }
         return false;
+    }
+
+    /** 의미 검색: 글자 3-gram 을 해시한 가짜 임베딩으로 색인 · 검색 · 캐시 · 도구 · 선조회를 본다. */
+    private static void semantic(BrowsingAnalysis a) throws Exception {
+        check("쿠키는 의미 색인에서 뺌", SemanticIndex.docText(rec(WebRecord.Kind.COOKIE, 1, "https://mega.nz/", "sid", 1)) == null);
+        check("검색어 문서에 종류 표시", "검색어: 도박 사이트".equals(
+                SemanticIndex.docText(rec(WebRecord.Kind.SEARCH, 1, "https://google.com/", "도박 사이트", 1))));
+        check("도구 목록: 색인 전에는 semantic_search 없음", !a.toolDefinitions().toString().contains("semantic_search"));
+
+        SemanticIndex idx = new SemanticIndex(a.records);
+        java.io.File cache = java.io.File.createTempFile("sllm-sem", ".bin");
+        cache.delete();
+        idx.build(SelfTest::fakeEmbed, cache, "fake", m -> { });
+        List<SemanticIndex.Hit> hits = idx.search("ccleaner", null, 5);
+        check("의미 검색 1등이 ccleaner 기록", !hits.isEmpty() && idx.doc(hits.get(0).doc).contains("ccleaner"));
+        check("같은 제목 · 도메인은 한 문서(naver 11일치 방문 → 1종)",
+                countDocs(idx, "naver.com") == 1 && idx.rows(firstDoc(idx, "naver.com")).length > 1);
+
+        SemanticIndex again = new SemanticIndex(a.records);
+        again.build(t -> { throw new java.io.IOException("다시 계산하면 안 됨"); }, cache, "fake", m -> { });
+        check("캐시가 있으면 다시 임베딩하지 않음", again.ready());
+        check("다른 모델의 캐시는 쓰지 않음", SemanticIndex.load(cache, "other").isEmpty());
+        cache.delete();
+
+        a.semantic = idx;
+        check("도구 목록: 색인이 붙으면 semantic_search", a.toolDefinitions().toString().contains("semantic_search"));
+        String out = a.runTool("semantic_search", "{\"query\":\"ccleaner\"}");
+        check("semantic_search 결과에 건수 · 출처 안내", out.contains("ccleaner 사용법") && out.contains("전부가 아닙니다"));
+        check("주제 질문 → 의미 검색 선조회", a.prefetch("파일 지우는 프로그램 썼어?").stream()
+                .anyMatch(c -> c[0].equals("semantic_search")));
+        check("요약 질문 → 의미 검색 안 함", a.prefetch("전체 활동을 요약해줘").isEmpty());
+        check("'PC 정리 프로그램' 은 주제 질문", a.prefetch("PC 정리 프로그램 받은 적 있어?").stream()
+                .anyMatch(c -> c[0].equals("semantic_search")));
+        check("'정리해줘' 는 의미 검색 안 함", a.prefetch("검색어를 정리해줘").isEmpty());
+        a.semantic = null;
+    }
+
+    private static float[][] fakeEmbed(List<String> texts) {
+        float[][] out = new float[texts.size()][256];
+        for (int i = 0; i < texts.size(); i++) {
+            String t = texts.get(i).toLowerCase(java.util.Locale.ROOT);
+            for (int j = 0; j + 3 <= t.length(); j++) {
+                out[i][Math.floorMod(t.substring(j, j + 3).hashCode(), 256)] += 1;
+            }
+        }
+        return out;
+    }
+
+    private static int countDocs(SemanticIndex idx, String part) {
+        int n = 0;
+        for (int i = 0; i < idx.size(); i++) {
+            n += idx.doc(i).startsWith("방문: ") && idx.doc(i).contains(part) ? 1 : 0;
+        }
+        return n;
+    }
+
+    private static int firstDoc(SemanticIndex idx, String part) {
+        for (int i = 0; i < idx.size(); i++) {
+            if (idx.doc(i).startsWith("방문: ") && idx.doc(i).contains(part)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static boolean alternates() {

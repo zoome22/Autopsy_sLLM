@@ -11,6 +11,7 @@ import java.awt.Window;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.beans.PropertyChangeListener;
+import java.io.File;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +21,8 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -78,6 +81,14 @@ public final class AgentTopComponent extends TopComponent {
 
     private State state = State.SETUP;
     private Runnable statusRunnable;
+    private String readyDetail = "";
+    private volatile String semanticNote = "";
+    /** 의미 색인은 한 번에 하나씩(임베딩 서버를 같이 쓴다). */
+    private static final ExecutorService SEMANTIC = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "sllm-semantic");
+        t.setDaemon(true);
+        return t;
+    });
     private boolean quiet; // 콤보를 코드로 채우는 중
     private int epoch;     // 준비 작업 번호. 늦게 끝난 옛 작업은 버린다
     private LlmClient client;
@@ -176,12 +187,18 @@ public final class AgentTopComponent extends TopComponent {
         }
         agent = null;
         analysis = null;
+        analyses.values().forEach(a -> {
+            if (a.semantic != null) {
+                a.semantic.cancel();
+            }
+        });
         analyses.clear();
+        semanticNote = "";
         stopServerAsync(); // 창을 닫으면 GPU 메모리를 돌려준다
     }
 
     private static void stopServerAsync() {
-        new Thread(ServerLauncher::stop, "sllm-server-stop").start();
+        new Thread(ServerLauncher::stopAll, "sllm-server-stop").start();
     }
 
     // ------------------------------------------------------------------ UI
@@ -503,13 +520,95 @@ public final class AgentTopComponent extends TopComponent {
                     + ")입니다. 질문과 조회 결과가 그 서버로 전송됩니다.");
         }
         showReady(analysis.inventory());
+        startSemantic(analysis);
     }
 
     /** 준비됨 상태와 초록 상태 줄. detail 은 모델 이름 뒤에 붙인다. */
     private void showReady(String detail) {
         setState(State.READY);
+        readyDetail = detail;
         String m = agent == null ? "" : agent.model();
-        status(GREEN, "준비됨 — " + (m.isEmpty() ? "서버 기본 모델" : m) + " · " + detail, null, null);
+        String sem = semanticNote;
+        status(GREEN, "준비됨 — " + (m.isEmpty() ? "서버 기본 모델" : m) + " · " + detail
+                + (sem.isEmpty() ? "" : " · " + sem), null, null);
+    }
+
+    /**
+     * 의미 검색 색인을 뒤에서 만든다(이 PC 실행일 때만). 임베딩 모델을 받고 → 임베딩 서버를 GPU 로 띄워 색인하고 →
+     * 대화 모델에 GPU 메모리를 돌려주도록 CPU 로 다시 띄운다(질문 하나는 CPU 로도 금방). 실패해도 다른 기능은 그대로.
+     */
+    private void startSemantic(BrowsingAnalysis a) {
+        if (!SllmSettings.isLocal() || !SllmSettings.semanticSearch() || a.semantic != null) {
+            return;
+        }
+        SemanticIndex idx = new SemanticIndex(a.records);
+        if (idx.size() == 0) {
+            return;
+        }
+        File cache;
+        try {
+            cache = new File(Case.getCurrentCaseThrows().getModuleDirectory(), "sLLM" + File.separator + "semantic-cache.bin");
+        } catch (NoCurrentCaseException ex) {
+            return;
+        }
+        // 다른 데이터 소스의 색인이 아직 만들어지는 중이면 멈춘다(다시 고르면 캐시로 금방 이어진다)
+        analyses.values().forEach(o -> {
+            if (o != a && o.semantic != null && !o.semantic.ready()) {
+                o.semantic.cancel();
+            }
+        });
+        a.semantic = idx;
+        String modelDir = SllmSettings.modelDir();
+        semanticProgress("의미 검색 준비 중");
+        SEMANTIC.submit(() -> {
+            try {
+                if (idx.cancelled()) {
+                    detach(a, idx);
+                    return;
+                }
+                File model = EngineInstaller.embeddingModel(modelDir, this::semanticProgress);
+                ServerLauncher e = ServerLauncher.EMBED;
+                e.start(model, this::semanticProgress, false);
+                idx.build(new LlmClient("http://127.0.0.1:" + e.port(), "")::embed, cache, model.getName(),
+                        this::semanticProgress);
+                if (idx.cancelled()) {
+                    detach(a, idx);
+                    return;
+                }
+                e.start(model, x -> { }, true);
+                semanticProgress("의미 검색 켜짐 (" + idx.size() + "종)");
+            } catch (Exception ex) {
+                detach(a, idx);
+                if (idx.cancelled()) {
+                    return;
+                }
+                LOG.log(Level.WARNING, "sLLM: semantic index failed", ex);
+                String msg = ex.getMessage();
+                SwingUtilities.invokeLater(() -> {
+                    if (isOpened()) {
+                        transcript.block(Transcript.Kind.SYSTEM,
+                                "의미 검색을 켜지 못했습니다(다른 기능은 그대로 됩니다): " + msg);
+                    }
+                });
+                semanticProgress("");
+            }
+        });
+    }
+
+    /** 끝내지 못한 색인을 떼어 낸다(도구가 사라지고, 다음에 그 자료를 열면 다시 만든다). */
+    private static void detach(BrowsingAnalysis a, SemanticIndex idx) {
+        if (a.semantic == idx) {
+            a.semantic = null;
+        }
+    }
+
+    private void semanticProgress(String note) {
+        semanticNote = note;
+        SwingUtilities.invokeLater(() -> {
+            if (state == State.READY) {
+                showReady(readyDetail);
+            }
+        });
     }
 
     private void modelChosen() {
@@ -653,6 +752,9 @@ public final class AgentTopComponent extends TopComponent {
                 return "사이트 기록 모으기 · " + m.getOrDefault("host", "");
             case "get_findings":
                 return "안티포렌식 룰 탐지 결과 확인";
+            case "semantic_search":
+                return "의미 검색 · " + m.getOrDefault("query", "")
+                        + (m.get("artifact") != null && !"any".equals(m.get("artifact")) ? " · 종류 " + m.get("artifact") : "");
             default:
                 return name + " " + m;
         }

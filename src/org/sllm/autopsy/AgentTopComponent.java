@@ -2,21 +2,25 @@ package org.sllm.autopsy;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Component;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.Insets;
+import java.awt.Window;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.beans.PropertyChangeListener;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.time.ZoneId;
-import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.swing.BorderFactory;
@@ -128,8 +132,8 @@ public final class AgentTopComponent extends TopComponent {
         }
         tc.requestActive();
         // 따로 뜨는 창이 Autopsy 본 창 뒤에 숨지 않게 앞으로 가져온다
-        javax.swing.SwingUtilities.invokeLater(() -> {
-            java.awt.Window w = javax.swing.SwingUtilities.getWindowAncestor(tc);
+        SwingUtilities.invokeLater(() -> {
+            Window w = SwingUtilities.getWindowAncestor(tc);
             if (w != null && w != WindowManager.getDefault().getMainWindow()) {
                 w.toFront();
             }
@@ -155,7 +159,7 @@ public final class AgentTopComponent extends TopComponent {
                 + "데이터 소스에 Recent Activity 인제스트가 돌아 있어야 합니다. 자료는 기본적으로 이 PC 밖으로 나가지 않습니다.");
         loadDataSources();
         SwingUtilities.invokeLater(() -> {
-            if (!SllmSettings.configured() && !SllmSettings.showDialog(this)) {
+            if (!SllmSettings.configured() && !SettingsDialog.show(this)) {
                 showSetupNeeded();
                 return;
             }
@@ -173,7 +177,10 @@ public final class AgentTopComponent extends TopComponent {
         agent = null;
         analysis = null;
         analyses.clear();
-        // 창을 닫으면 GPU 메모리를 돌려준다
+        stopServerAsync(); // 창을 닫으면 GPU 메모리를 돌려준다
+    }
+
+    private static void stopServerAsync() {
         new Thread(ServerLauncher::stop, "sllm-server-stop").start();
     }
 
@@ -208,7 +215,7 @@ public final class AgentTopComponent extends TopComponent {
         quickPanel.add(new JLabel("예시:"));
         for (String q : QUICK) {
             JButton b = new JButton(q);
-            b.setMargin(new java.awt.Insets(1, 6, 1, 6));
+            b.setMargin(new Insets(1, 6, 1, 6));
             b.setFont(b.getFont().deriveFont(b.getFont().getSize2D() - 1f));
             b.addActionListener(e -> ask(q));
             quickPanel.add(b);
@@ -218,7 +225,7 @@ public final class AgentTopComponent extends TopComponent {
         input.setWrapStyleWord(true);
         JPanel inputRow = new JPanel(new BorderLayout(6, 0));
         inputRow.add(new JScrollPane(input), BorderLayout.CENTER);
-        sendButton.setPreferredSize(new java.awt.Dimension(90, 48));
+        sendButton.setPreferredSize(new Dimension(90, 48));
         inputRow.add(sendButton, BorderLayout.EAST);
 
         JPanel options = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
@@ -263,7 +270,7 @@ public final class AgentTopComponent extends TopComponent {
             }
         });
         settingsButton.addActionListener(e -> {
-            if (SllmSettings.showDialog(this)) {
+            if (SettingsDialog.show(this)) {
                 client = null;
                 agent = null;
                 prepare();
@@ -296,7 +303,7 @@ public final class AgentTopComponent extends TopComponent {
         settingsButton.setEnabled(idle);
         newChatButton.setEnabled(ready);
         input.setEnabled(ready);
-        for (java.awt.Component c : quickPanel.getComponents()) {
+        for (Component c : quickPanel.getComponents()) {
             c.setEnabled(ready);
         }
         sendButton.setText(s == State.GENERATING ? "중지" : "보내기");
@@ -325,7 +332,7 @@ public final class AgentTopComponent extends TopComponent {
     private void showSetupNeeded() {
         setState(State.SETUP);
         status(GRAY, "LLM 연결 방법을 정하면 바로 시작합니다.", "연결 설정", () -> {
-            if (SllmSettings.showDialog(this)) {
+            if (SettingsDialog.show(this)) {
                 prepare();
             }
         });
@@ -348,15 +355,10 @@ public final class AgentTopComponent extends TopComponent {
 
     // ------------------------------------------------------------ 준비
 
+    /** 준비 결과: 서버 연결 + 그 데이터 소스의 분석(웹 기록이 없으면 null). */
     private static final class Prepared {
-        LlmClient client;
-        List<String> modelList = new ArrayList<>();
-        String model = "";
-        int ctx;
+        Connector.Connection conn;
         BrowsingAnalysis data;
-        boolean freshData;
-        Map<String, Integer> counts;
-        final List<String> notes = new ArrayList<>();
     }
 
     /** 서버 연결 → (필요하면 서버 실행) → 자료 읽기. 어디서 불러도 된다. */
@@ -386,24 +388,8 @@ public final class AgentTopComponent extends TopComponent {
             @Override
             protected Prepared doInBackground() throws Exception {
                 Prepared p = new Prepared();
-                p.client = oldClient != null ? oldClient : new LlmClient(SllmSettings.baseUrl(), SllmSettings.apiKey());
-                connect(p, this::publish);
-                int ctx = p.client.contextSize();
-                p.ctx = ctx > 0 ? ctx : SllmSettings.contextSize();
-
-                if (cached != null) {
-                    p.data = cached;
-                    return p;
-                }
-                BlackboardLoader loader = new BlackboardLoader(c, dsKey < 0 ? null : dsKey);
-                List<WebRecord> records = loader.load(this::publish, SllmSettings.maxRowsPerType());
-                p.counts = loader.counts;
-                if (!records.isEmpty()) {
-                    publish("집계 · 룰 탐지 중…");
-                    ZoneId zone = TimeZoneUtils.getTimeZone().toZoneId();
-                    p.data = new BrowsingAnalysis(records, zone);
-                    p.freshData = true;
-                }
+                p.conn = Connector.connect(oldClient, this::publish);
+                p.data = cached != null ? cached : readCase(c, dsKey, this::publish);
                 return p;
             }
 
@@ -418,8 +404,7 @@ public final class AgentTopComponent extends TopComponent {
             protected void done() {
                 if (my != epoch) {
                     if (!isOpened()) {
-                        // 모델을 불러오는 사이 창을 닫았다 — 늦게 뜬 서버도 끈다
-                        new Thread(ServerLauncher::stop, "sllm-server-stop").start();
+                        stopServerAsync(); // 모델을 불러오는 사이 창을 닫았다 — 늦게 뜬 서버도 끈다
                     }
                     return;
                 }
@@ -445,41 +430,15 @@ public final class AgentTopComponent extends TopComponent {
         }.execute();
     }
 
-    /** 서버에 붙는다. 이 PC 모드면 고른 모델로 llama-server 를 (다시) 띄운다. 백그라운드에서 돈다. */
-    private static void connect(Prepared p, java.util.function.Consumer<String> progress) throws Exception {
-        if (SllmSettings.isLocal()) {
-            p.modelList = SllmSettings.localModels();
-            String want = p.modelList.contains(SllmSettings.localModel()) ? SllmSettings.localModel()
-                    : SllmSettings.defaultLocalModel(p.modelList);
-            boolean up = p.client.health() == 200;
-            if (up && !ServerLauncher.isRunning()) {
-                // 사용자가 직접 띄운 서버가 같은 포트에 있다 — 그대로 쓴다
-                List<String> served = p.client.listModels();
-                p.model = served.isEmpty() ? "" : served.get(0);
-                if (!served.isEmpty() && !served.get(0).equalsIgnoreCase(want)) {
-                    p.notes.add("포트 " + SllmSettings.localPort() + " 에 이미 떠 있는 서버(" + served.get(0)
-                            + ")를 씁니다. 목록의 모델로 바꾸려면 그 서버를 끄세요.");
-                }
-                if (!p.model.isEmpty() && !p.modelList.contains(p.model)) {
-                    p.modelList.add(0, p.model);
-                }
-                return;
-            }
-            if (!up || !ServerLauncher.runningModel().equals(want)) {
-                progress.accept("모델 불러오는 중 (" + want + ")…");
-                ServerLauncher.start(want, progress);
-            }
-            p.model = want;
-            return;
+    /** 케이스에서 웹 아티팩트를 읽어 분석한다. 기록이 없으면 null. 백그라운드 스레드용. */
+    private static BrowsingAnalysis readCase(Case c, long dsKey, Consumer<String> progress) throws TskCoreException {
+        List<WebRecord> records = new BlackboardLoader(c, dsKey < 0 ? null : dsKey)
+                .load(progress, SllmSettings.maxRowsPerType());
+        if (records.isEmpty()) {
+            return null;
         }
-        try {
-            p.modelList = p.client.listModels();
-        } catch (IOException ex) {
-            throw new IOException(p.client.baseUrl() + " 에 연결할 수 없습니다 (" + ex.getMessage() + ").\n"
-                    + "→ 서버가 켜져 있는지, '⚙ 연결 설정' 의 주소가 맞는지 확인하세요.");
-        }
-        String saved = SllmSettings.remoteModel();
-        p.model = p.modelList.contains(saved) ? saved : (p.modelList.isEmpty() ? "" : p.modelList.get(0));
+        progress.accept("집계 · 룰 탐지 중…");
+        return new BrowsingAnalysis(records, TimeZoneUtils.getTimeZone().toZoneId());
     }
 
     /** 모델 목록을 채운다. 코드가 채우는 동안에는 선택 이벤트를 무시한다. */
@@ -499,8 +458,9 @@ public final class AgentTopComponent extends TopComponent {
     }
 
     private void ready(Prepared p, long dsKey) {
-        fillModels(p.modelList, p.model);
-        p.notes.forEach(n -> transcript.block(Transcript.Kind.SYSTEM, n));
+        Connector.Connection conn = p.conn;
+        fillModels(conn.models, conn.model);
+        conn.notes.forEach(n -> transcript.block(Transcript.Kind.SYSTEM, n));
 
         if (p.data == null) {
             setState(State.PROBLEM);
@@ -512,8 +472,8 @@ public final class AgentTopComponent extends TopComponent {
             return;
         }
         analyses.put(dsKey, p.data);
-        boolean newAgent = agent == null || analysis != p.data || client != p.client;
-        client = p.client;
+        boolean newAgent = agent == null || analysis != p.data || client != conn.client;
+        client = conn.client;
         if (newAgent) {
             analysis = p.data;
             String template = null;
@@ -525,26 +485,31 @@ public final class AgentTopComponent extends TopComponent {
             } catch (IOException ex) {
                 transcript.block(Transcript.Kind.ERROR, "지시문 파일을 읽지 못해 기본 지시문을 씁니다: " + ex.getMessage());
             }
-            agent = new ChatAgent(client, analysis, p.model, analysis.systemPrompt(template), p.ctx,
-                    SllmSettings.temperature());
+            agent = new ChatAgent(client, analysis, conn.model, analysis.systemPrompt(template),
+                    conn.contextTokens, SllmSettings.temperature());
             DataSourceItem ds = (DataSourceItem) dataSources.getSelectedItem();
             transcript.block(Transcript.Kind.SYSTEM, "자료: " + (ds == null ? "전체" : ds.label) + " — "
                     + analysis.inventory() + " · 시간대 " + analysis.digest.zoneId);
-            if (agent.systemTooLarge(p.ctx)) {
-                transcript.block(Transcript.Kind.ERROR, "집계가 모델 컨텍스트(" + p.ctx + ")에 비해 큽니다. "
+            if (agent.systemTooLarge(conn.contextTokens)) {
+                transcript.block(Transcript.Kind.ERROR, "집계가 모델 컨텍스트(" + conn.contextTokens + ")에 비해 큽니다. "
                         + "고급 설정에서 컨텍스트를 늘리세요.");
             }
             transcript.block(Transcript.Kind.REPORT, analysis.report().trim());
         } else {
-            agent.setModel(p.model);
+            agent.setModel(conn.model);
         }
         if (!SllmSettings.isLocalAddress()) {
             transcript.block(Transcript.Kind.ERROR, "주의: 서버가 이 PC 밖(" + client.baseUrl()
                     + ")입니다. 질문과 조회 결과가 그 서버로 전송됩니다.");
         }
+        showReady(analysis.inventory());
+    }
+
+    /** 준비됨 상태와 초록 상태 줄. detail 은 모델 이름 뒤에 붙인다. */
+    private void showReady(String detail) {
         setState(State.READY);
-        status(GREEN, "준비됨 — " + (p.model.isEmpty() ? "서버 기본 모델" : p.model) + " · " + analysis.inventory(),
-                null, null);
+        String m = agent == null ? "" : agent.model();
+        status(GREEN, "준비됨 — " + (m.isEmpty() ? "서버 기본 모델" : m) + " · " + detail, null, null);
     }
 
     private void modelChosen() {
@@ -556,15 +521,15 @@ public final class AgentTopComponent extends TopComponent {
             if (!SllmSettings.localModels().contains(m)) {
                 return; // 직접 띄운 외부 서버 항목
             }
-            SllmSettings.setLocalModel(m);
+            SllmSettings.saveModel(m);
             transcript.block(Transcript.Kind.SYSTEM, "모델을 " + m + " 로 바꿉니다. 대화는 이어집니다.");
             prepare(); // 서버를 그 모델로 다시 띄운다
         } else {
-            SllmSettings.setRemoteModel(m);
+            SllmSettings.saveModel(m);
             if (agent != null) {
                 agent.setModel(m);
-                transcript.block(Transcript.Kind.SYSTEM, "모델: " + m + " (대화는 이어집니다)");
-                status(GREEN, "준비됨 — " + m + " · " + analysis.inventory(), null, null);
+                transcript.block(Transcript.Kind.SYSTEM, "모델을 " + m + " 로 바꿉니다. 대화는 이어집니다.");
+                showReady(analysis.inventory());
             }
         }
     }
@@ -657,16 +622,13 @@ public final class AgentTopComponent extends TopComponent {
                     Throwable t = ex.getCause() == null ? ex : ex.getCause();
                     LOG.log(Level.WARNING, "sLLM: chat failed", t);
                     transcript.block(Transcript.Kind.ERROR, "오류: " + t.getMessage());
-                    if (t instanceof java.net.ConnectException) {
+                    if (t instanceof ConnectException) {
                         setState(State.PROBLEM);
                         status(RED, "LLM 서버와 연결이 끊겼습니다.", "다시 연결", AgentTopComponent.this::prepare);
                         return;
                     }
                 }
-                setState(State.READY);
-                status(GREEN, "준비됨 — " + (a.model().isEmpty() ? "서버 기본 모델" : a.model()) + " · "
-                        + String.format("마지막 답변 %.1f초", (System.currentTimeMillis() - started) / 1000.0),
-                        null, null);
+                showReady(String.format("마지막 답변 %.1f초", (System.currentTimeMillis() - started) / 1000.0));
             }
         }.execute();
     }

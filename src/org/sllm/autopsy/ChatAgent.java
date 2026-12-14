@@ -2,8 +2,13 @@ package org.sllm.autopsy;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 대화 기록을 들고 도구 호출 왕복을 도는 에이전트. 한 번에 한 질문만 처리하며
@@ -30,6 +35,10 @@ final class ChatAgent {
     private static final int MAX_TOOL_ROUNDS = 8;
     private static final int MAX_TOKENS = 4096;
     private static final int LOOP_NEEDLE = 160;
+    /** 답변 · 도구 결과 몫으로 남겨 두는 컨텍스트(토큰). */
+    private static final int REPLY_RESERVE = 3000;
+    /** 대화 기록에 최소한 남길 예산(글자). */
+    private static final int MIN_HISTORY = 4000;
 
     private final LlmClient client;
     private final BrowsingAnalysis data;
@@ -39,7 +48,7 @@ final class ChatAgent {
     private final double temperature;
     private final List<Map<String, Object>> messages = new ArrayList<>();
     /** 도구 호출을 거절한 모델. 이 모델에는 도구 없이, 조회 결과를 글로 붙여 보낸다. */
-    private final java.util.Set<String> noToolModels = new java.util.HashSet<>();
+    private final Set<String> noToolModels = new HashSet<>();
 
     /**
      * @param contextTokens 서버 컨텍스트 크기. 대화 기록 예산을 정한다.
@@ -51,15 +60,14 @@ final class ChatAgent {
         this.model = model;
         this.system = system;
         this.temperature = temperature;
-        // 한국어는 대략 1글자 ≈ 1토큰. 답변 · 도구 결과 몫(3000)을 남긴다.
-        long budget = (long) contextTokens - 3000 - system.length();
-        this.historyBudgetChars = Math.max(4000, budget);
+        // 한국어는 대략 1글자 ≈ 1토큰으로 본다
+        this.historyBudgetChars = Math.max(MIN_HISTORY, (long) contextTokens - REPLY_RESERVE - system.length());
         reset();
     }
 
     /** 집계만으로 컨텍스트를 거의 다 쓰는지. */
     boolean systemTooLarge(int contextTokens) {
-        return (long) contextTokens - 3000 - system.length() < 4000;
+        return (long) contextTokens - REPLY_RESERVE - system.length() < MIN_HISTORY;
     }
 
     /** 대화 중에 모델을 바꾼다. 기록은 그대로 이어진다. */
@@ -77,7 +85,6 @@ final class ChatAgent {
     }
 
     /** 질문 하나를 처리한다. 실패 · 취소한 턴은 기록에서 되돌린다. thinking=false 면 생각 단계를 끈다. */
-    @SuppressWarnings("unchecked")
     synchronized Outcome ask(String question, boolean thinking, Listener l) throws IOException {
         trimHistory();
         int mark = messages.size();
@@ -87,91 +94,19 @@ final class ChatAgent {
             prefetch(question, l);
             for (int round = 0; round <= MAX_TOOL_ROUNDS; round++) {
                 String m = model;
-                // 마지막 차례는 도구 없이: 지금까지 찾은 기록으로 답을 마무리하게 한다.
+                // 마지막 차례는 도구 없이: 지금까지 찾은 기록으로 답을 마무리하게 한다
                 boolean lastRound = round == MAX_TOOL_ROUNDS;
-                boolean useTools = !noToolModels.contains(m) && !lastRound;
+                boolean useTools = !lastRound && !noToolModels.contains(m);
                 if (lastRound) {
                     l.onNotice("조회를 " + MAX_TOOL_ROUNDS + "번 했습니다. 지금까지 찾은 기록으로 답합니다.");
                 }
-                Map<String, Object> body = MiniJson.obj("messages",
-                        useTools ? messages : lastRound ? withFinalNudge(plainMessages(messages)) : plainMessages(messages),
-                        "stream", true, "temperature", temperature);
-                if (useTools) {
-                    body.put("tools", data.toolDefinitions());
-                }
-                if (!m.isEmpty()) {
-                    body.put("model", m);
-                }
-                // 추론 모델(Qwen3 등)의 생각 단계. 끄면 몇 배 빠르다. 모르는 서버는 무시한다.
-                body.put("chat_template_kwargs", MiniJson.obj("enable_thinking", thinking));
-                body.put("max_tokens", MAX_TOKENS);
-                boolean[] looped = {false};
-                StringBuilder text = new StringBuilder();
-                List<String[]> calls = new ArrayList<>(); // id, name, arguments
+                Reply reply = new Reply();
                 try {
-                client.streamChat(MiniJson.stringify(body), chunk -> {
-                    Object choices = chunk.get("choices");
-                    if (!(choices instanceof List) || ((List<Object>) choices).isEmpty()) {
-                        return;
-                    }
-                    Object c0 = ((List<Object>) choices).get(0);
-                    if (!(c0 instanceof Map)) {
-                        return;
-                    }
-                    Object deltaObj = ((Map<String, Object>) c0).get("delta");
-                    if (!(deltaObj instanceof Map)) {
-                        return;
-                    }
-                    Map<String, Object> delta = (Map<String, Object>) deltaObj;
-                    // llama.cpp: reasoning_content, Ollama 등: reasoning
-                    for (String k : new String[]{"reasoning_content", "reasoning"}) {
-                        if (delta.get(k) instanceof String && !((String) delta.get(k)).isEmpty()) {
-                            l.onReasoning((String) delta.get(k));
-                        }
-                    }
-                    if (delta.get("content") instanceof String && !looped[0]) {
-                        String t = (String) delta.get("content");
-                        text.append(t);
-                        l.onToken(t);
-                        int cut = repetitionCut(text);
-                        if (cut >= 0) {
-                            // 작은 모델이 같은 단락을 끝없이 되풀이하는 경우. 첫 반복까지만 남긴다.
-                            looped[0] = true;
-                            text.setLength(cut);
-                            client.stopStream();
-                        }
-                    }
-                    if (delta.get("tool_calls") instanceof List) {
-                        for (Object item : (List<Object>) delta.get("tool_calls")) {
-                            if (!(item instanceof Map)) {
-                                continue;
-                            }
-                            Map<String, Object> tc = (Map<String, Object>) item;
-                            int idx = tc.get("index") instanceof Number ? ((Number) tc.get("index")).intValue() : calls.size();
-                            while (calls.size() <= idx) {
-                                calls.add(new String[]{"", "", ""});
-                            }
-                            String[] call = calls.get(idx);
-                            if (tc.get("id") instanceof String) {
-                                call[0] = (String) tc.get("id");
-                            }
-                            if (tc.get("function") instanceof Map) {
-                                Map<String, Object> fn = (Map<String, Object>) tc.get("function");
-                                if (fn.get("name") instanceof String) {
-                                    call[1] += (String) fn.get("name");
-                                }
-                                if (fn.get("arguments") instanceof String) {
-                                    call[2] += (String) fn.get("arguments");
-                                } else if (fn.get("arguments") instanceof Map) {
-                                    call[2] += MiniJson.stringify(fn.get("arguments"));
-                                }
-                            }
-                        }
-                    }
-                });
+                    client.streamChat(MiniJson.stringify(requestBody(m, useTools, lastRound, thinking)),
+                            chunk -> reply.accept(chunk, l, client));
                 } catch (IOException ex) {
-                    if (useTools && text.length() == 0 && calls.isEmpty() && rejectsTools(ex)) {
-                        // 도구를 지원하지 않는 모델 · 템플릿. 이 모델에는 도구 없이 다시 묻는다.
+                    if (useTools && reply.isEmpty() && rejectsTools(ex)) {
+                        // 도구를 지원하지 않는 모델 · 템플릿. 이 모델에는 도구 없이 다시 묻는다
                         noToolModels.add(m);
                         l.onNotice("이 모델은 도구 호출을 지원하지 않아, 코드가 미리 찾은 기록과 집계만으로 답합니다.");
                         round--;
@@ -183,41 +118,143 @@ final class ChatAgent {
                     truncate(mark);
                     return Outcome.CANCELLED;
                 }
-                if (looped[0]) {
+                if (reply.looped) {
                     l.onToken("\n\n(같은 내용이 되풀이되어 생성을 멈췄습니다)");
                 }
-                if (calls.isEmpty() || looped[0] || lastRound) {
-                    messages.add(MiniJson.obj("role", "assistant", "content", text.toString()));
+                if (reply.calls.isEmpty() || reply.looped || lastRound) {
+                    messages.add(MiniJson.obj("role", "assistant", "content", reply.text.toString()));
                     return Outcome.DONE;
                 }
-                List<Object> callList = new ArrayList<>();
-                for (int i = 0; i < calls.size(); i++) {
-                    String[] c = calls.get(i);
-                    if (c[0].isEmpty()) {
-                        c[0] = "call_" + round + "_" + i;
-                    }
-                    callList.add(MiniJson.obj("id", c[0], "type", "function",
-                            "function", MiniJson.obj("name", c[1], "arguments", c[2].isEmpty() ? "{}" : c[2])));
-                }
-                messages.add(MiniJson.obj("role", "assistant", "content", text.length() == 0 ? null : text.toString(),
-                        "tool_calls", callList));
-                for (String[] c : calls) {
-                    Object args;
-                    try {
-                        args = c[2].trim().isEmpty() ? MiniJson.obj() : MiniJson.parse(c[2]);
-                    } catch (RuntimeException ex) {
-                        args = c[2];
-                    }
-                    l.onTool(c[1], args);
-                    String result = data.runTool(c[1], c[2]);
-                    l.onToolResult(c[1], firstLine(result));
-                    messages.add(MiniJson.obj("role", "tool", "tool_call_id", c[0], "content", result));
-                }
+                runToolCalls(reply, round, l);
             }
-            throw new IOException("도구 호출이 " + MAX_TOOL_ROUNDS + "번을 넘었습니다");
+            throw new IllegalStateException("unreachable: 마지막 차례는 항상 답을 낸다");
         } catch (IOException | RuntimeException ex) {
             truncate(mark);
             throw ex;
+        }
+    }
+
+    private Map<String, Object> requestBody(String m, boolean useTools, boolean lastRound, boolean thinking) {
+        List<Map<String, Object>> msgs = useTools ? messages
+                : lastRound ? withFinalNudge(plainMessages(messages)) : plainMessages(messages);
+        Map<String, Object> body = MiniJson.obj("messages", msgs, "stream", true, "temperature", temperature,
+                "max_tokens", MAX_TOKENS,
+                // 추론 모델(Qwen3 등)의 생각 단계. 끄면 몇 배 빠르다. 모르는 서버는 무시한다
+                "chat_template_kwargs", MiniJson.obj("enable_thinking", thinking));
+        if (useTools) {
+            body.put("tools", data.toolDefinitions());
+        }
+        if (!m.isEmpty()) {
+            body.put("model", m);
+        }
+        return body;
+    }
+
+    /** 모델이 부른 도구를 실행하고 호출 · 결과를 기록에 넣는다. */
+    private void runToolCalls(Reply reply, int round, Listener l) {
+        List<Object> callList = new ArrayList<>();
+        for (int i = 0; i < reply.calls.size(); i++) {
+            String[] c = reply.calls.get(i);
+            if (c[0].isEmpty()) {
+                c[0] = "call_" + round + "_" + i;
+            }
+            callList.add(MiniJson.obj("id", c[0], "type", "function",
+                    "function", MiniJson.obj("name", c[1], "arguments", c[2].isEmpty() ? "{}" : c[2])));
+        }
+        String text = reply.text.toString();
+        messages.add(MiniJson.obj("role", "assistant", "content", text.isEmpty() ? null : text, "tool_calls", callList));
+        for (String[] c : reply.calls) {
+            Object args;
+            try {
+                args = c[2].trim().isEmpty() ? MiniJson.obj() : MiniJson.parse(c[2]);
+            } catch (RuntimeException ex) {
+                args = c[2];
+            }
+            l.onTool(c[1], args);
+            String result = data.runTool(c[1], c[2]);
+            l.onToolResult(c[1], firstLine(result));
+            messages.add(MiniJson.obj("role", "tool", "tool_call_id", c[0], "content", result));
+        }
+    }
+
+    /** 스트리밍 응답 한 번을 모은다: 본문, 도구 호출 조각, 반복 여부. */
+    private static final class Reply {
+        final StringBuilder text = new StringBuilder();
+        /** {id, name, arguments}. 조각으로 오므로 이어 붙인다. */
+        final List<String[]> calls = new ArrayList<>();
+        boolean looped;
+
+        boolean isEmpty() {
+            return text.length() == 0 && calls.isEmpty();
+        }
+
+        @SuppressWarnings("unchecked")
+        void accept(Map<String, Object> chunk, Listener l, LlmClient client) {
+            Map<String, Object> delta = delta(chunk);
+            if (delta == null) {
+                return;
+            }
+            // llama.cpp: reasoning_content, Ollama 등: reasoning
+            for (String k : new String[]{"reasoning_content", "reasoning"}) {
+                if (delta.get(k) instanceof String && !((String) delta.get(k)).isEmpty()) {
+                    l.onReasoning((String) delta.get(k));
+                }
+            }
+            if (delta.get("content") instanceof String && !looped) {
+                String t = (String) delta.get("content");
+                text.append(t);
+                l.onToken(t);
+                int cut = repetitionCut(text);
+                if (cut >= 0) {
+                    // 작은 모델이 같은 단락을 끝없이 되풀이하는 경우. 첫 반복까지만 남긴다
+                    looped = true;
+                    text.setLength(cut);
+                    client.stopStream();
+                }
+            }
+            if (delta.get("tool_calls") instanceof List) {
+                for (Object item : (List<Object>) delta.get("tool_calls")) {
+                    if (item instanceof Map) {
+                        addCallPiece((Map<String, Object>) item);
+                    }
+                }
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private void addCallPiece(Map<String, Object> tc) {
+            int idx = tc.get("index") instanceof Number ? ((Number) tc.get("index")).intValue() : calls.size();
+            while (calls.size() <= idx) {
+                calls.add(new String[]{"", "", ""});
+            }
+            String[] call = calls.get(idx);
+            if (tc.get("id") instanceof String) {
+                call[0] = (String) tc.get("id");
+            }
+            if (tc.get("function") instanceof Map) {
+                Map<String, Object> fn = (Map<String, Object>) tc.get("function");
+                if (fn.get("name") instanceof String) {
+                    call[1] += (String) fn.get("name");
+                }
+                if (fn.get("arguments") instanceof String) {
+                    call[2] += (String) fn.get("arguments");
+                } else if (fn.get("arguments") instanceof Map) {
+                    call[2] += MiniJson.stringify(fn.get("arguments"));
+                }
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private static Map<String, Object> delta(Map<String, Object> chunk) {
+            Object choices = chunk.get("choices");
+            if (!(choices instanceof List) || ((List<Object>) choices).isEmpty()) {
+                return null;
+            }
+            Object c0 = ((List<Object>) choices).get(0);
+            if (!(c0 instanceof Map) || !(((Map<String, Object>) c0).get("delta") instanceof Map)) {
+                return null;
+            }
+            return (Map<String, Object>) ((Map<String, Object>) c0).get("delta");
         }
     }
 
@@ -238,10 +275,9 @@ final class ChatAgent {
     }
 
     private static boolean rejectsTools(IOException ex) {
-        String msg = String.valueOf(ex.getMessage()).toLowerCase(java.util.Locale.ROOT);
-        return msg.startsWith("http 4") || msg.startsWith("http 5")
-                ? msg.contains("tool") || msg.contains("function") || msg.contains("template")
-                : false;
+        String msg = String.valueOf(ex.getMessage()).toLowerCase(Locale.ROOT);
+        return (msg.startsWith("http 4") || msg.startsWith("http 5"))
+                && (msg.contains("tool") || msg.contains("function") || msg.contains("template"));
     }
 
     /**
@@ -251,7 +287,7 @@ final class ChatAgent {
     @SuppressWarnings("unchecked")
     static List<Map<String, Object>> plainMessages(List<Map<String, Object>> in) {
         List<Map<String, Object>> out = new ArrayList<>();
-        Map<String, String> names = new java.util.HashMap<>();
+        Map<String, String> names = new HashMap<>();
         for (Map<String, Object> msg : in) {
             Object role = msg.get("role");
             if ("assistant".equals(role) && msg.get("tool_calls") instanceof List) {
@@ -279,7 +315,7 @@ final class ChatAgent {
                     lastUser.put("content", lastUser.get("content") + block);
                 }
             } else {
-                out.add(new java.util.LinkedHashMap<>(msg));
+                out.add(new LinkedHashMap<>(msg));
             }
         }
         // 연속된 assistant 는 합친다

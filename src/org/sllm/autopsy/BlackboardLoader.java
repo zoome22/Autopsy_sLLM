@@ -2,7 +2,6 @@ package org.sllm.autopsy;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -21,7 +20,6 @@ final class BlackboardLoader {
     private final SleuthkitCase skCase;
     private final Long dataSourceId; // null = 전체
     private final Map<Long, String> sourcePathCache = new HashMap<>();
-    final Map<String, Integer> counts = new LinkedHashMap<>();
 
     BlackboardLoader(Case c, Long dataSourceId) {
         this.skCase = c.getSleuthkitCase();
@@ -62,9 +60,6 @@ final class BlackboardLoader {
             if (n % 5000 == 0 && n > 0) {
                 progress.accept(label + " 읽는 중… " + n + "건");
             }
-        }
-        if (n > 0) {
-            counts.put(kind.key, n);
         }
     }
 

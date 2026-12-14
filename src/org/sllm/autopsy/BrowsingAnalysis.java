@@ -1,17 +1,21 @@
 package org.sllm.autopsy;
 
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -268,10 +272,10 @@ final class BrowsingAnalysis {
         if (first == Long.MAX_VALUE) {
             return null;
         }
-        java.time.format.DateTimeFormatter f = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+        DateTimeFormatter f = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
         return new String[]{
-            java.time.Instant.ofEpochSecond(first - 1800).atZone(zone).format(f),
-            java.time.Instant.ofEpochSecond(last + 1860).atZone(zone).format(f)};
+            Instant.ofEpochSecond(first - 1800).atZone(zone).format(f),
+            Instant.ofEpochSecond(last + 1860).atZone(zone).format(f)};
     }
 
     /** 흔한 서비스의 한글 이름. 값은 도메인의 첫 이름표(coupang.com → coupang). */
@@ -292,7 +296,7 @@ final class BrowsingAnalysis {
                 labels.add(a[1]);
             }
         }
-        Map<String, Integer> visits = new java.util.HashMap<>();
+        Map<String, Integer> visits = new HashMap<>();
         for (WebRecord r : records) {
             if (!r.host.isEmpty()) {
                 visits.merge(r.host, r.kind == WebRecord.Kind.HISTORY ? 1 : 0, Integer::sum);
@@ -318,10 +322,10 @@ final class BrowsingAnalysis {
 
     /** "3월 11일" 의 연도: 그 날짜에 기록이 있는 해, 없으면 마지막 기록의 해. */
     private LocalDate resolveYear(int month, int day) {
-        Set<Integer> years = new java.util.TreeSet<>(Collections.reverseOrder());
+        Set<Integer> years = new TreeSet<>(Collections.reverseOrder());
         for (WebRecord r : records) {
             if (r.time > 0) {
-                LocalDate d = java.time.Instant.ofEpochSecond(r.time).atZone(zone).toLocalDate();
+                LocalDate d = Instant.ofEpochSecond(r.time).atZone(zone).toLocalDate();
                 if (d.getMonthValue() == month && d.getDayOfMonth() == day) {
                     years.add(d.getYear());
                 }
@@ -331,7 +335,7 @@ final class BrowsingAnalysis {
         if (!years.isEmpty()) {
             year = years.iterator().next();
         } else if (digest.lastTime > 0) {
-            year = java.time.Instant.ofEpochSecond(digest.lastTime).atZone(zone).getYear();
+            year = Instant.ofEpochSecond(digest.lastTime).atZone(zone).getYear();
         } else {
             return null;
         }

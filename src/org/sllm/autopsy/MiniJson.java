@@ -1,6 +1,7 @@
 package org.sllm.autopsy;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -89,7 +90,7 @@ final class MiniJson {
 
     @SafeVarargs
     static <T> List<T> arr(T... items) {
-        return new ArrayList<>(java.util.Arrays.asList(items));
+        return new ArrayList<>(Arrays.asList(items));
     }
 
     static Object parse(String text) {

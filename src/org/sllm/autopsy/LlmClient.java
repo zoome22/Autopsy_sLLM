@@ -8,6 +8,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -74,7 +75,7 @@ final class LlmClient {
     /** 서버가 제공하는 모델 이름들(/v1/models). llama.cpp 라우터 · Ollama · LM Studio 는 여러 개다. */
     @SuppressWarnings("unchecked")
     List<String> listModels() throws IOException {
-        List<String> out = new java.util.ArrayList<>();
+        List<String> out = new ArrayList<>();
         Object v = MiniJson.parse(get("/v1/models"));
         if (v instanceof Map) {
             Object data = ((Map<String, Object>) v).get("data");
@@ -90,12 +91,6 @@ final class LlmClient {
             }
         }
         return out;
-    }
-
-    /** 서버의 첫 모델 이름. 모르면 "". */
-    String firstModel() throws IOException {
-        List<String> m = listModels();
-        return m.isEmpty() ? "" : m.get(0);
     }
 
     /** llama-server 의 /props 에서 컨텍스트 크기. 다른 서버면 0. */

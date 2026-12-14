@@ -1,6 +1,7 @@
 package org.sllm.autopsy;
 
 import java.awt.Color;
+import java.awt.Insets;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.swing.JTextPane;
@@ -25,7 +26,7 @@ final class Transcript {
 
     Transcript() {
         pane.setEditable(false);
-        pane.setMargin(new java.awt.Insets(8, 10, 8, 10));
+        pane.setMargin(new Insets(8, 10, 8, 10));
     }
 
     JTextPane component() {

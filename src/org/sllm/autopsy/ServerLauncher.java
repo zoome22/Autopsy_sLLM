@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -21,6 +22,8 @@ final class ServerLauncher {
     private static Process process;
     private static String model = ""; // 띄운 모델 파일 이름
     private static final Deque<String> TAIL = new ArrayDeque<>();
+    private static final int TAIL_LINES = 60;
+    private static final long LOAD_TIMEOUT_MIN = 10;
     private static boolean hookInstalled;
 
     private ServerLauncher() {
@@ -45,26 +48,7 @@ final class ServerLauncher {
         stop();
         synchronized (ServerLauncher.class) {
             File exe = SllmSettings.llamaServerExe();
-            List<String> cmd = new ArrayList<>();
-            cmd.add(exe.getAbsolutePath());
-            cmd.add("-m");
-            cmd.add(new File(SllmSettings.modelDir(), modelFile).getAbsolutePath());
-            cmd.add("-c");
-            cmd.add(String.valueOf(SllmSettings.contextSize()));
-            cmd.add("--host");
-            cmd.add("127.0.0.1");
-            cmd.add("--port");
-            cmd.add(String.valueOf(SllmSettings.localPort()));
-            cmd.add("--jinja");
-            if (SllmSettings.gpuLayers() >= 0) {
-                cmd.add("-ngl");
-                cmd.add(String.valueOf(SllmSettings.gpuLayers()));
-            }
-            for (String a : SllmSettings.extraArgs().split("\\s+")) {
-                if (!a.isEmpty()) {
-                    cmd.add(a);
-                }
-            }
+            List<String> cmd = command(exe, modelFile);
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(exe.getParentFile()); // 옆의 ggml · CUDA DLL 을 찾도록
             pb.redirectErrorStream(true);
@@ -81,7 +65,7 @@ final class ServerLauncher {
             }
         }
         LlmClient probe = new LlmClient("http://127.0.0.1:" + SllmSettings.localPort(), "");
-        long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10);
+        long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(LOAD_TIMEOUT_MIN);
         int dots = 0;
         while (System.currentTimeMillis() < deadline) {
             if (!isRunning()) {
@@ -97,7 +81,28 @@ final class ServerLauncher {
             Thread.sleep(1000);
         }
         stop();
-        throw new IOException("llama-server 가 10분 안에 준비되지 않았습니다:\n" + tail(12));
+        throw new IOException("llama-server 가 " + LOAD_TIMEOUT_MIN + "분 안에 준비되지 않았습니다:\n" + tail(12));
+    }
+
+    /** llama-server 명령줄. 이 PC 에서만 받도록 127.0.0.1 에 묶는다. */
+    private static List<String> command(File exe, String modelFile) {
+        List<String> cmd = new ArrayList<>(List.of(
+                exe.getAbsolutePath(),
+                "-m", new File(SllmSettings.modelDir(), modelFile).getAbsolutePath(),
+                "-c", String.valueOf(SllmSettings.contextSize()),
+                "--host", "127.0.0.1",
+                "--port", String.valueOf(SllmSettings.localPort()),
+                "--jinja")); // 모델의 채팅 템플릿(도구 호출 포함)을 쓴다
+        if (SllmSettings.gpuLayers() >= 0) {
+            cmd.add("-ngl");
+            cmd.add(String.valueOf(SllmSettings.gpuLayers()));
+        }
+        for (String a : SllmSettings.extraArgs().split("\\s+")) {
+            if (!a.isEmpty()) {
+                cmd.add(a);
+            }
+        }
+        return cmd;
     }
 
     private static void drain(Process p) {
@@ -106,7 +111,7 @@ final class ServerLauncher {
             while ((line = r.readLine()) != null) {
                 synchronized (ServerLauncher.class) {
                     TAIL.addLast(line.replaceAll("\u001B\\[[0-9;]*m", ""));
-                    while (TAIL.size() > 60) {
+                    while (TAIL.size() > TAIL_LINES) {
                         TAIL.removeFirst();
                     }
                 }
@@ -138,7 +143,7 @@ final class ServerLauncher {
 
     /** 흔한 실패 원인을 한 줄로. 모르면 빈 문자열. */
     static String explain(String log) {
-        String l = log.toLowerCase(java.util.Locale.ROOT);
+        String l = log.toLowerCase(Locale.ROOT);
         if (l.contains("unknown pre-tokenizer") || l.contains("unknown model architecture")
                 || l.contains("unknown architecture")) {
             return "\n→ 이 llama-server 버전이 이 모델 형식을 지원하지 않습니다. 목록에서 다른 모델을 고르거나, "

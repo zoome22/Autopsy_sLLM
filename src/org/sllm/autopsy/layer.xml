@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE filesystem PUBLIC "-//NetBeans//DTD Filesystem 1.2//EN" "http://www.netbeans.org/dtds/filesystem-1_2.dtd">
+<filesystem>
+    <folder name="Actions">
+        <folder name="Tools">
+            <file name="org-sllm-autopsy-OpenAgentAction.instance">
+                <attr name="instanceClass" stringvalue="org.sllm.autopsy.OpenAgentAction"/>
+            </file>
+        </folder>
+    </folder>
+    <folder name="Menu">
+        <folder name="Tools">
+            <file name="org-sllm-autopsy-OpenAgentAction.shadow">
+                <attr name="originalFile" stringvalue="Actions/Tools/org-sllm-autopsy-OpenAgentAction.instance"/>
+                <attr name="position" intvalue="1450"/>
+            </file>
+        </folder>
+    </folder>
+    <!-- 타임라인·지도처럼 별도 창으로 뜨는 모드 -->
+    <folder name="Windows2">
+        <folder name="Modes">
+            <file name="sllmAgent.wsmode" url="sllmAgentWsmode.xml"/>
+        </folder>
+    </folder>
+</filesystem>

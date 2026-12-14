@@ -1,7 +1,7 @@
 ﻿# Autopsy 플러그인(.nbm) 빌드. NetBeans · Ant 없이 JDK 와 설치된 Autopsy 의 jar 만 쓴다.
 #   .\build.ps1                                  # 기본 Autopsy 위치
 #   .\build.ps1 -AutopsyDir "D:\Autopsy-4.22.0"
-# 결과: build\org-sllm-autopsy.nbm  → Autopsy: Tools > Plugins > Downloaded > Add Plugins
+# 결과: build\org-sllm-autopsy.nbm  → .\install.ps1 또는 Autopsy: Tools > Plugins > Downloaded > Add Plugins
 param(
     [string]$AutopsyDir = $(if ($env:AUTOPSY_HOME) { $env:AUTOPSY_HOME } else { 'C:\Program Files\Autopsy-4.22.0' }),
     [string]$Version = '1.0'
@@ -21,7 +21,8 @@ if (-not (Test-Path "$AutopsyDir\autopsy\modules\org-sleuthkit-autopsy-core.jar"
     throw "Autopsy 를 찾을 수 없습니다: $AutopsyDir  (-AutopsyDir 로 지정)"
 }
 $javac = (Get-Command javac -ErrorAction SilentlyContinue).Source
-if (-not $javac) { throw 'javac 를 찾을 수 없습니다. JDK 17 이상을 설치하세요.' }
+if (-not $javac -and $env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\javac.exe")) { $javac = "$env:JAVA_HOME\bin\javac.exe" }
+if (-not $javac) { throw 'javac 를 찾을 수 없습니다. JDK 17 이상을 설치하세요(PATH 또는 JAVA_HOME).' }
 
 # ---- 컴파일 클래스패스: 실제로 import 하는 모듈만
 function Find-Jar([string]$name) {

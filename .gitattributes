@@ -1,0 +1,4 @@
+* text=auto
+# Windows PowerShell 5.1 은 BOM 없는 UTF-8 스크립트의 한글을 깨뜨린다: .ps1 은 UTF-8(BOM) + CRLF 로 둔다
+*.ps1 text eol=crlf
+*.nbm binary

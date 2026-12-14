@@ -19,6 +19,10 @@ final class ChatAgent {
         void onTool(String name, Object args);
 
         void onToolResult(String name, String summary);
+
+        /** 사용자에게 알릴 일(예: 이 모델은 도구 호출을 못 해 선조회만 씀). */
+        default void onNotice(String text) {
+        }
     }
 
     enum Outcome { DONE, CANCELLED }
@@ -29,11 +33,13 @@ final class ChatAgent {
 
     private final LlmClient client;
     private final BrowsingAnalysis data;
-    private final String model;
+    private volatile String model;
     private final String system;
     private final long historyBudgetChars;
     private final double temperature;
     private final List<Map<String, Object>> messages = new ArrayList<>();
+    /** 도구 호출을 거절한 모델. 이 모델에는 도구 없이, 조회 결과를 글로 붙여 보낸다. */
+    private final java.util.Set<String> noToolModels = new java.util.HashSet<>();
 
     /**
      * @param contextTokens 서버 컨텍스트 크기. 대화 기록 예산을 정한다.
@@ -56,6 +62,15 @@ final class ChatAgent {
         return (long) contextTokens - 3000 - system.length() < 4000;
     }
 
+    /** 대화 중에 모델을 바꾼다. 기록은 그대로 이어진다. */
+    void setModel(String m) {
+        model = m == null ? "" : m;
+    }
+
+    String model() {
+        return model;
+    }
+
     synchronized void reset() {
         messages.clear();
         messages.add(MiniJson.obj("role", "system", "content", system));
@@ -71,10 +86,15 @@ final class ChatAgent {
         try {
             prefetch(question, l);
             for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
-                Map<String, Object> body = MiniJson.obj("messages", messages, "stream", true,
-                        "tools", data.toolDefinitions(), "temperature", temperature);
-                if (!model.isEmpty()) {
-                    body.put("model", model);
+                String m = model;
+                boolean useTools = !noToolModels.contains(m);
+                Map<String, Object> body = MiniJson.obj("messages", useTools ? messages : plainMessages(messages),
+                        "stream", true, "temperature", temperature);
+                if (useTools) {
+                    body.put("tools", data.toolDefinitions());
+                }
+                if (!m.isEmpty()) {
+                    body.put("model", m);
                 }
                 // 추론 모델(Qwen3 등)의 생각 단계. 끄면 몇 배 빠르다. 모르는 서버는 무시한다.
                 body.put("chat_template_kwargs", MiniJson.obj("enable_thinking", thinking));
@@ -82,6 +102,7 @@ final class ChatAgent {
                 boolean[] looped = {false};
                 StringBuilder text = new StringBuilder();
                 List<String[]> calls = new ArrayList<>(); // id, name, arguments
+                try {
                 client.streamChat(MiniJson.stringify(body), chunk -> {
                     Object choices = chunk.get("choices");
                     if (!(choices instanceof List) || ((List<Object>) choices).isEmpty()) {
@@ -142,6 +163,16 @@ final class ChatAgent {
                         }
                     }
                 });
+                } catch (IOException ex) {
+                    if (useTools && text.length() == 0 && calls.isEmpty() && rejectsTools(ex)) {
+                        // 도구를 지원하지 않는 모델 · 템플릿. 이 모델에는 도구 없이 다시 묻는다.
+                        noToolModels.add(m);
+                        l.onNotice("이 모델은 도구 호출을 지원하지 않아, 코드가 미리 찾은 기록과 집계만으로 답합니다.");
+                        round--;
+                        continue;
+                    }
+                    throw ex;
+                }
                 if (client.isCancelled()) {
                     truncate(mark);
                     return Outcome.CANCELLED;
@@ -182,6 +213,64 @@ final class ChatAgent {
             truncate(mark);
             throw ex;
         }
+    }
+
+    private static boolean rejectsTools(IOException ex) {
+        String msg = String.valueOf(ex.getMessage()).toLowerCase(java.util.Locale.ROOT);
+        return msg.startsWith("http 4") || msg.startsWith("http 5")
+                ? msg.contains("tool") || msg.contains("function") || msg.contains("template")
+                : false;
+    }
+
+    /**
+     * 도구를 모르는 모델용 기록: 도구 호출 메시지는 빼고, 도구 결과는 앞의 사용자 질문 뒤에
+     * 글로 붙인다(역할이 user/assistant 로 번갈아야 하는 템플릿도 통과한다).
+     */
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> plainMessages(List<Map<String, Object>> in) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        Map<String, String> names = new java.util.HashMap<>();
+        for (Map<String, Object> msg : in) {
+            Object role = msg.get("role");
+            if ("assistant".equals(role) && msg.get("tool_calls") instanceof List) {
+                for (Object c : (List<Object>) msg.get("tool_calls")) {
+                    if (c instanceof Map && ((Map<String, Object>) c).get("function") instanceof Map) {
+                        Map<String, Object> fn = (Map<String, Object>) ((Map<String, Object>) c).get("function");
+                        names.put(String.valueOf(((Map<String, Object>) c).get("id")), String.valueOf(fn.get("name")));
+                    }
+                }
+                Object content = msg.get("content");
+                if (content instanceof String && !((String) content).trim().isEmpty()) {
+                    out.add(MiniJson.obj("role", "assistant", "content", content));
+                }
+            } else if ("tool".equals(role)) {
+                Map<String, Object> lastUser = null;
+                for (int i = out.size() - 1; i >= 0; i--) {
+                    if ("user".equals(out.get(i).get("role"))) {
+                        lastUser = out.get(i);
+                        break;
+                    }
+                }
+                String block = "\n\n[코드가 조회한 기록 — " + names.getOrDefault(String.valueOf(msg.get("tool_call_id")), "조회")
+                        + "]\n" + msg.get("content");
+                if (lastUser != null) {
+                    lastUser.put("content", lastUser.get("content") + block);
+                }
+            } else {
+                out.add(new java.util.LinkedHashMap<>(msg));
+            }
+        }
+        // 연속된 assistant 는 합친다
+        List<Map<String, Object>> merged = new ArrayList<>();
+        for (Map<String, Object> msg : out) {
+            Map<String, Object> prev = merged.isEmpty() ? null : merged.get(merged.size() - 1);
+            if (prev != null && "assistant".equals(prev.get("role")) && "assistant".equals(msg.get("role"))) {
+                prev.put("content", prev.get("content") + "\n" + msg.get("content"));
+            } else {
+                merged.add(msg);
+            }
+        }
+        return merged;
     }
 
     /** 질문에서 알아낸 조회를 모델이 직접 부른 것처럼 기록에 넣는다. */

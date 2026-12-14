@@ -71,20 +71,31 @@ final class LlmClient {
         return readAll(c.getInputStream());
     }
 
-    /** 서버에 올라간 첫 모델 이름. 모르면 "". */
+    /** 서버가 제공하는 모델 이름들(/v1/models). llama.cpp 라우터 · Ollama · LM Studio 는 여러 개다. */
     @SuppressWarnings("unchecked")
-    String firstModel() throws IOException {
+    List<String> listModels() throws IOException {
+        List<String> out = new java.util.ArrayList<>();
         Object v = MiniJson.parse(get("/v1/models"));
         if (v instanceof Map) {
             Object data = ((Map<String, Object>) v).get("data");
-            if (data instanceof List && !((List<Object>) data).isEmpty()) {
-                Object first = ((List<Object>) data).get(0);
-                if (first instanceof Map) {
-                    return MiniJson.str((Map<String, Object>) first, "id");
+            if (data instanceof List) {
+                for (Object o : (List<Object>) data) {
+                    if (o instanceof Map) {
+                        String id = MiniJson.str((Map<String, Object>) o, "id");
+                        if (!id.isEmpty() && !out.contains(id)) {
+                            out.add(id);
+                        }
+                    }
                 }
             }
         }
-        return "";
+        return out;
+    }
+
+    /** 서버의 첫 모델 이름. 모르면 "". */
+    String firstModel() throws IOException {
+        List<String> m = listModels();
+        return m.isEmpty() ? "" : m.get(0);
     }
 
     /** llama-server 의 /props 에서 컨텍스트 크기. 다른 서버면 0. */

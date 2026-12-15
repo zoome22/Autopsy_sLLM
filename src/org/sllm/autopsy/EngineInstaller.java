@@ -86,6 +86,19 @@ final class EngineInstaller {
         return f;
     }
 
+    /**
+     * 이미 있는 엔진 폴더: 후보 중 llama-server.exe 가 있는 첫 폴더. 빈 값 · null 은 건너뛴다. 없으면 null.
+     * 받기 전에 먼저 찾아서, 엔진이 이미 있는 PC 에서 같은 것을 또 받지 않게 한다.
+     */
+    static File findExisting(String... dirs) {
+        for (String d : dirs) {
+            if (d != null && !d.trim().isEmpty() && new File(d.trim(), SERVER_EXE).isFile()) {
+                return new File(d.trim());
+            }
+        }
+        return null;
+    }
+
     /** 자동으로 받은 엔진을 둘 폴더: Autopsy 사용자 폴더 아래. */
     static File autoDir() {
         String user = System.getProperty("netbeans.user", System.getProperty("user.home"));

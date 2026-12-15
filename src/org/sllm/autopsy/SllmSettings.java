@@ -20,6 +20,8 @@ final class SllmSettings {
 
     static final String KEY_MODE = "mode";
     static final String KEY_SERVER_DIR = "serverDir";
+    /** 예전 판이 쓰던 llama-server.exe 경로(읽기만 한다). */
+    static final String KEY_LEGACY_EXE = "llamaServerPath";
     static final String KEY_MODEL_DIR = "modelDir";
     static final String KEY_LOCAL_MODEL = "localModel";
     static final String KEY_URL = "serverUrl";
@@ -65,10 +67,24 @@ final class SllmSettings {
         return prefs().get(KEY_SERVER_DIR, "").trim();
     }
 
-    /** 실제로 쓸 엔진 폴더. */
+    /**
+     * 실제로 쓸 엔진 폴더. 지정한 폴더가 있으면 그것. 없으면 이미 있는 엔진을 찾는다:
+     * 예전 설정의 llama-server.exe 경로 → 모델 폴더 → 전에 받아 둔 자동 폴더. 다 없으면 자동 폴더(처음 시작할 때 받는다).
+     */
     static String serverDir() {
         String d = engineOverride();
-        return d.isEmpty() ? EngineInstaller.autoDir().getPath() : d;
+        if (!d.isEmpty()) {
+            return d;
+        }
+        File found = existingEngine(modelDir());
+        return found != null ? found.getPath() : EngineInstaller.autoDir().getPath();
+    }
+
+    /** 지정 폴더 없이 쓸 수 있는, 이미 있는 엔진 폴더(modelDir 은 지금 고른 모델 폴더). 없으면 null. */
+    static File existingEngine(String modelDir) {
+        String legacy = prefs().get(KEY_LEGACY_EXE, "").trim();
+        String legacyDir = legacy.isEmpty() ? null : new File(legacy).getParent();
+        return EngineInstaller.findExisting(legacyDir, modelDir, EngineInstaller.autoDir().getPath());
     }
 
     static File llamaServerExe() {

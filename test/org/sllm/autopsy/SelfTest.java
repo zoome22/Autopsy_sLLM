@@ -57,6 +57,17 @@ public final class SelfTest {
         check("새 드라이버 CUDA UMD 13.3 → 13", EngineInstaller.cudaMajor("| NVIDIA-SMI 610.88  KMD Version: 610.88  CUDA UMD Version: 13.3 |") == 13);
         check("nvidia-smi 없음 → 0", EngineInstaller.cudaMajor("'nvidia-smi' is not recognized") == 0);
 
+        // 이미 있는 엔진은 받지 않는다: 후보 중 llama-server.exe 가 있는 첫 폴더
+        java.io.File noEngine = java.nio.file.Files.createTempDirectory("sllm-a").toFile();
+        java.io.File withEngine = java.nio.file.Files.createTempDirectory("sllm-b").toFile();
+        new java.io.File(withEngine, EngineInstaller.SERVER_EXE).createNewFile();
+        check("엔진 찾기: 없는 폴더 · 빈 값은 건너뛰고 있는 폴더", withEngine.equals(
+                EngineInstaller.findExisting(null, "", noEngine.getPath(), withEngine.getPath())));
+        check("엔진 찾기: 아무 데도 없으면 null(→ 받는다)", EngineInstaller.findExisting(noEngine.getPath(), "") == null);
+        new java.io.File(withEngine, EngineInstaller.SERVER_EXE).delete();
+        withEngine.delete();
+        noEngine.delete();
+
         // JSON
         Object back = MiniJson.parse(MiniJson.stringify(MiniJson.obj("a", "한글 \"따옴표\"\n", "n", 3, "b", true)));
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));

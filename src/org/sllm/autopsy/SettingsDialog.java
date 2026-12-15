@@ -63,9 +63,18 @@ final class SettingsDialog {
             } else if (!ed.isEmpty() && !new File(ed, SERVER_EXE).isFile()) {
                 localCheck.setText("<html><font color='#b00020'>고급 설정의 엔진 폴더에 llama-server.exe 가 없습니다.</font></html>");
             } else {
-                boolean ready = !ed.isEmpty() || new File(EngineInstaller.autoDir(), SERVER_EXE).isFile();
-                localCheck.setText("<html><font color='#1b7f3b'>✓ 모델 " + n + "개</font>"
-                        + (ready ? "" : " · 엔진은 처음 시작할 때 자동으로 받습니다(한 번만)") + "</html>");
+                File found = ed.isEmpty() ? existingEngine(md) : new File(ed);
+                String engine;
+                if (found == null) {
+                    engine = " · 엔진은 처음 시작할 때 자동으로 받습니다(한 번만)";
+                } else if (found.equals(EngineInstaller.autoDir())) {
+                    engine = ""; // 전에 받아 둔 것
+                } else if (found.equals(new File(md))) {
+                    engine = " · 엔진: 모델 폴더의 llama-server.exe 를 씀(받지 않음)";
+                } else {
+                    engine = " · 엔진: " + found.getPath() + " (받지 않음)";
+                }
+                localCheck.setText("<html><font color='#1b7f3b'>✓ 모델 " + n + "개</font>" + engine + "</html>");
             }
         };
         JPanel localPanel = form(

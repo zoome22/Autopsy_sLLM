@@ -197,7 +197,7 @@ final class OtherArtifacts {
         return BrowsingAnalysis.clip(o.toString(), 500) + "\n";
     }
 
-    /** 의미 검색용 짧은 글. 값만 이어 붙인다(이름은 종류마다 같아서 뜻을 흐린다). */
+    /** RAG용 짧은 글. 값만 이어 붙인다(이름은 종류마다 같아서 뜻을 흐린다). */
     static String docText(CaseRecord r) {
         StringBuilder b = new StringBuilder(r.label).append(": ");
         int start = b.length();

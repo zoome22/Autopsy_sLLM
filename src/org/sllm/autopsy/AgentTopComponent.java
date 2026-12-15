@@ -85,7 +85,7 @@ public final class AgentTopComponent extends TopComponent {
     private Runnable statusRunnable;
     private String readyDetail = "";
     private volatile String semanticNote = "";
-    /** 의미 색인은 한 번에 하나씩(임베딩 서버를 같이 쓴다). */
+    /** RAG 색인은 한 번에 하나씩(임베딩 서버를 같이 쓴다). */
     private static final ExecutorService SEMANTIC = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "sllm-semantic");
         t.setDaemon(true);
@@ -543,7 +543,7 @@ public final class AgentTopComponent extends TopComponent {
     }
 
     /**
-     * 의미 검색 색인을 뒤에서 만든다(이 PC 실행일 때만). 임베딩 모델을 받고 → 임베딩 서버를 GPU 로 띄워 색인하고 →
+     * RAG 색인을 뒤에서 만든다(이 PC 실행일 때만). 임베딩 모델을 받고 → 임베딩 서버를 GPU 로 띄워 색인하고 →
      * 대화 모델에 GPU 메모리를 돌려주도록 CPU 로 다시 띄운다(질문 하나는 CPU 로도 금방). 실패해도 다른 기능은 그대로.
      */
     private void startSemantic(BrowsingAnalysis a) {
@@ -567,15 +567,15 @@ public final class AgentTopComponent extends TopComponent {
             }
         });
         a.semantic = idx;
-        String modelDir = SllmSettings.modelDir();
-        semanticProgress("의미 검색 준비 중");
+        List<String> ragDirs = SllmSettings.ragModelDirs();
+        semanticProgress("RAG 준비 중");
         SEMANTIC.submit(() -> {
             try {
                 if (idx.cancelled()) {
                     detach(a, idx);
                     return;
                 }
-                File model = EngineInstaller.embeddingModel(modelDir, this::semanticProgress);
+                File model = EngineInstaller.embeddingModel(ragDirs, this::semanticProgress);
                 ServerLauncher e = ServerLauncher.EMBED;
                 e.start(model, this::semanticProgress, false);
                 idx.build(new LlmClient("http://127.0.0.1:" + e.port(), "")::embed, cache, model.getName(),
@@ -585,7 +585,7 @@ public final class AgentTopComponent extends TopComponent {
                     return;
                 }
                 e.start(model, x -> { }, true);
-                semanticProgress("의미 검색 켜짐 (" + idx.size() + "종)");
+                semanticProgress("RAG 켜짐 (" + idx.size() + "종)");
             } catch (Exception ex) {
                 detach(a, idx);
                 if (idx.cancelled()) {
@@ -596,7 +596,7 @@ public final class AgentTopComponent extends TopComponent {
                 SwingUtilities.invokeLater(() -> {
                     if (isOpened()) {
                         transcript.block(Transcript.Kind.SYSTEM,
-                                "의미 검색을 켜지 못했습니다(다른 기능은 그대로 됩니다): " + msg);
+                                "RAG를 켜지 못했습니다(다른 기능은 그대로 됩니다): " + msg);
                     }
                 });
                 semanticProgress("");
@@ -794,7 +794,7 @@ public final class AgentTopComponent extends TopComponent {
             case "get_findings":
                 return "안티포렌식 룰 탐지 결과 확인";
             case "semantic_search":
-                return "의미 검색 · " + m.getOrDefault("query", "")
+                return "RAG 검색 · " + m.getOrDefault("query", "")
                         + (m.get("artifact") != null && !"any".equals(m.get("artifact")) ? " · 종류 " + m.get("artifact") : "");
             case "search_artifacts": {
                 StringBuilder b = new StringBuilder("아티팩트 검색");

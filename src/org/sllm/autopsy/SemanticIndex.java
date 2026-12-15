@@ -21,13 +21,13 @@ import java.util.PriorityQueue;
 import java.util.function.Consumer;
 
 /**
- * 의미 검색용 색인. 방문 · 검색어 · 다운로드 · 북마크 기록과 브라우저 밖 아티팩트(실행 · USB · 최근 문서 등)를
+ * RAG용 색인. 방문 · 검색어 · 다운로드 · 북마크 기록과 브라우저 밖 아티팩트(실행 · USB · 최근 문서 등)를
  * 짧은 글(문서)로 바꿔 임베딩하고, 질문과 뜻이 가까운 문서를 찾는다. 쿠키 · 캐시는 이름이 뜻을 담지 않아 뺀다.
  * <p>
  * 같은 글은 한 번만 임베딩하고(여러 기록이 한 문서를 공유), 벡터는 int8 로 줄여 메모리를 아낀다.
  * 벡터는 케이스 폴더의 캐시 파일에 남겨 다음에 열 때 다시 계산하지 않는다.
  * <p>
- * 의미 검색은 '비슷한 것 상위 몇 개' 라서 빠짐이 있을 수 있다. 건수 · 시각은 결정론적 도구로 확인한다.
+ * RAG는 '비슷한 것 상위 몇 개' 라서 빠짐이 있을 수 있다. 건수 · 시각은 결정론적 도구로 확인한다.
  */
 final class SemanticIndex {
 
@@ -245,7 +245,7 @@ final class SemanticIndex {
                     added = true;
                 }
                 done += part.size();
-                progress.accept("의미 색인 " + progressText());
+                progress.accept("RAG 색인 " + progressText());
             }
         } finally {
             if (added && cache != null) {

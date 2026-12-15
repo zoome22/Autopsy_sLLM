@@ -56,7 +56,7 @@ final class BrowsingAnalysis {
     final OtherArtifacts others;
     final List<Finding> findings = new ArrayList<>();
     final List<String> limits = new ArrayList<>();
-    /** 의미 검색 색인. 이 PC 실행에서 색인을 만들기 시작하면 붙는다(null 이면 도구도 없음). */
+    /** RAG 색인. 이 PC 실행에서 색인을 만들기 시작하면 붙는다(null 이면 도구도 없음). */
     volatile SemanticIndex semantic;
     private final ZoneId zone;
     /** 이번 대화에서 도구가 모델에게 보여 준 행(WebRecord · CaseRecord). 답변의 근거 아티팩트를 고를 때 쓴다. */
@@ -222,7 +222,7 @@ final class BrowsingAnalysis {
             "(?<![\\w@.-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,})(?![\\w-])", Pattern.CASE_INSENSITIVE);
     private static final Pattern Q_FINDINGS = Pattern.compile(
             "삭제|지웠|지운|은폐|숨기|숨긴|안티\\s*포렌식|흔적|정황|의심|수상|위장|시크릿|비밀\\s*모드|인코그니토");
-    /** 전체 개요 · 인사처럼 의미 검색이 도움이 안 되는 질문. */
+    /** 전체 개요 · 인사처럼 RAG가 도움이 안 되는 질문. */
     private static final Pattern Q_OVERVIEW = Pattern.compile(
             "요약|정리\\s*해|전체|통계|가장|많이|순위|몇\\s*건|몇\\s*번|안녕|고마|감사");
     private static final Pattern Q_AROUND = Pattern.compile("전후|앞뒤|전에|후에|이전|이후|직전|직후|다음에|그\\s*다음|그러고|하고\\s*나서");
@@ -724,10 +724,10 @@ final class BrowsingAnalysis {
     private String semanticSearch(Map<String, Object> args) {
         SemanticIndex sem = semantic;
         if (sem == null) {
-            return "Error: 의미 검색을 쓸 수 없습니다. search_records 의 keyword 로 찾으세요.";
+            return "Error: RAG를 쓸 수 없습니다. search_records 의 keyword 로 찾으세요.";
         }
         if (!sem.ready()) {
-            return "의미 색인을 만드는 중입니다(" + sem.progressText() + "). 지금은 search_records 의 keyword 로 찾으세요.";
+            return "RAG 색인을 만드는 중입니다(" + sem.progressText() + "). 지금은 search_records 의 keyword 로 찾으세요.";
         }
         String query = str(args, "query");
         if (query.isEmpty()) {
@@ -745,9 +745,9 @@ final class BrowsingAnalysis {
         try {
             hits = sem.search(query, kind, limit);
         } catch (java.io.IOException ex) {
-            return "Error: 의미 검색 실패(" + ex.getMessage() + "). search_records 로 찾으세요.";
+            return "Error: RAG 실패(" + ex.getMessage() + "). search_records 로 찾으세요.";
         }
-        StringBuilder o = new StringBuilder("의미 검색 \"").append(clip(query, 60)).append("\" — 뜻이 가까운 기록 ")
+        StringBuilder o = new StringBuilder("RAG 검색 \"").append(clip(query, 60)).append("\" — 뜻이 가까운 기록 ")
                 .append(hits.size()).append("종. 비슷한 것 위주의 후보이며 전부가 아닙니다. "
                         + "건수·시각은 search_records·host_activity").append(others.isEmpty() ? "" : "·search_artifacts")
                 .append(" 로 확인하세요.\n");
@@ -803,7 +803,7 @@ final class BrowsingAnalysis {
         return o.toString();
     }
 
-    /** 의미 검색 결과 중 브라우저 밖 아티팩트 한 줄. */
+    /** RAG 결과 중 브라우저 밖 아티팩트 한 줄. */
     private String semanticOtherLine(int n, SemanticIndex.Hit h, SemanticIndex sem, int[] rs) {
         CaseRecord r = others.records.get(sem.otherIndex(rs[0]));
         long first = 0;

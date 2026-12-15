@@ -110,7 +110,8 @@ final class SettingsDialog {
         JSpinner temp = new JSpinner(new SpinnerNumberModel(temperature(), 0.0, 2.0, 0.1));
         JSpinner maxRows = spinner(maxRowsPerType(), 1000, 5000000, 10000);
         JTextField prompt = new JTextField(promptFile(), 24);
-        JCheckBox semantic = new JCheckBox("의미 검색 (이 PC 실행 · 처음 한 번 임베딩 모델 639 MB 받음)", semanticSearch());
+        JCheckBox semantic = new JCheckBox("RAG — 키워드 없이 주제로 기록 찾기 (이 PC 실행 · 모델 폴더에 없으면 처음 한 번 639 MB 받음)",
+                semanticSearch());
         JPanel advanced = form(
                 row("엔진 폴더 (비우면 자동)", engineDir, folderButton(engineDir, check)),
                 row("포트 (이 PC 실행)", port, null),
@@ -238,12 +239,18 @@ final class SettingsDialog {
         b.addActionListener(e -> {
             JFileChooser fc = new JFileChooser();
             fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+            // 칸의 폴더, 비었으면 최근에 고른 폴더를 골라 둔 채로 연다(그 폴더의 상위에서 그 폴더가 선택된 상태)
             String cur = target.getText().trim();
-            if (!cur.isEmpty()) {
-                fc.setCurrentDirectory(new File(cur));
+            File start = !cur.isEmpty() && new File(cur).isDirectory() ? new File(cur) : lastFolder();
+            if (start != null) {
+                File parent = start.getAbsoluteFile().getParentFile();
+                fc.setCurrentDirectory(parent != null ? parent : start);
+                fc.setSelectedFile(start.getAbsoluteFile());
             }
             if (fc.showOpenDialog(b) == JFileChooser.APPROVE_OPTION) {
-                target.setText(fc.getSelectedFile().getAbsolutePath());
+                File picked = fc.getSelectedFile().getAbsoluteFile();
+                rememberFolder(picked);
+                target.setText(picked.getPath());
                 after.run();
             }
         });

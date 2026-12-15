@@ -16,6 +16,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -23,7 +24,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * 처음 한 번 받는 것들: 모델을 돌릴 엔진(llama.cpp 의 llama-server)과 의미 검색용 임베딩 모델.
+ * 처음 한 번 받는 것들: 모델을 돌릴 엔진(llama.cpp 의 llama-server)과 RAG용 임베딩 모델.
  * 엔진은 Autopsy 사용자 폴더에 푼다.
  * NVIDIA GPU(CUDA 13 이상 드라이버)면 CUDA 판, 아니면 CPU 판. 받은 파일은 SHA-256 으로 확인한다.
  * 엔진 zip 은 이 저장소의 릴리스에 올려 둔 것이다(llama.cpp b10635 에서 llama-server 에 필요한 파일만).
@@ -52,7 +53,7 @@ final class EngineInstaller {
         }
     }
 
-    /** 의미 검색용 임베딩 모델(Qwen 공식 GGUF). 모델 폴더에 같은 이름의 파일이 있으면 그것을 쓴다. */
+    /** RAG용 임베딩 모델(Qwen 공식 GGUF). 모델 폴더에 같은 이름의 파일이 있으면 그것을 쓴다. */
     static final String EMBED_MODEL = "Qwen3-Embedding-0.6B-Q8_0.gguf";
     private static final String EMBED_URL =
             "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/" + EMBED_MODEL;
@@ -62,23 +63,51 @@ final class EngineInstaller {
     private EngineInstaller() {
     }
 
-    /** 임베딩 모델 파일. 모델 폴더 → 자동 폴더 순으로 찾고, 없으면 받는다. */
-    static File embeddingModel(String modelDir, Consumer<String> progress) throws IOException {
-        String md = modelDir == null ? "" : modelDir;
-        if (!md.isEmpty() && new File(md, EMBED_MODEL).isFile()) {
-            return new File(md, EMBED_MODEL);
+    /**
+     * 이미 있는 RAG 모델: 후보 폴더마다 정해진 파일 이름을 먼저, 없으면 다른 양자화의 Qwen3-Embedding(.gguf)을 찾는다.
+     * 빈 값 · null 은 건너뛴다. 없으면 null.
+     */
+    static File findEmbeddingModel(String... dirs) {
+        for (String d : dirs) {
+            if (d == null || d.trim().isEmpty()) {
+                continue;
+            }
+            File dir = new File(d.trim());
+            File exact = new File(dir, EMBED_MODEL);
+            if (exact.isFile()) {
+                return exact;
+            }
+            File[] other = dir.listFiles((x, n) -> n.toLowerCase(java.util.Locale.ROOT).startsWith("qwen3-embedding")
+                    && n.toLowerCase(java.util.Locale.ROOT).endsWith(".gguf"));
+            if (other != null && other.length > 0) {
+                java.util.Arrays.sort(other);
+                return other[0];
+            }
         }
-        File f = new File(autoDir().getParentFile(), "models" + File.separator + EMBED_MODEL);
-        if (f.isFile()) {
-            return f;
+        return null;
+    }
+
+    /** 받은 RAG 모델을 두는 폴더. */
+    static File autoModelDir() {
+        return new File(autoDir().getParentFile(), "models");
+    }
+
+    /** RAG 모델 파일. 후보 폴더 → 전에 받아 둔 폴더 순으로 찾고, 어디에도 없을 때만 받는다. */
+    static File embeddingModel(List<String> dirs, Consumer<String> progress) throws IOException {
+        List<String> all = new java.util.ArrayList<>(dirs);
+        all.add(autoModelDir().getPath());
+        File found = findEmbeddingModel(all.toArray(new String[0]));
+        if (found != null) {
+            return found;
         }
+        File f = new File(autoModelDir(), EMBED_MODEL);
         Files.createDirectories(f.getParentFile().toPath());
         File part = new File(f.getPath() + ".part");
         try {
-            download(EMBED_URL, part, EMBED_SHA256, EMBED_SIZE, "의미 검색 모델 받는 중 (처음 한 번)", progress);
+            download(EMBED_URL, part, EMBED_SHA256, EMBED_SIZE, "RAG 모델 받는 중 (처음 한 번)", progress);
             Files.move(part.toPath(), f.toPath(), StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException ex) {
-            throw new IOException("의미 검색 모델을 받지 못했습니다 (" + ex.getMessage() + ").\n"
+            throw new IOException("RAG 모델을 받지 못했습니다 (" + ex.getMessage() + ").\n"
                     + "→ 인터넷이 없는 PC 라면 " + EMBED_URL + " 를 받아 모델 폴더에 넣으세요.", ex);
         } finally {
             Files.deleteIfExists(part.toPath());

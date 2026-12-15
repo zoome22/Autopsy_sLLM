@@ -65,6 +65,19 @@ public final class SelfTest {
                 EngineInstaller.findExisting(null, "", noEngine.getPath(), withEngine.getPath())));
         check("엔진 찾기: 아무 데도 없으면 null(→ 받는다)", EngineInstaller.findExisting(noEngine.getPath(), "") == null);
         new java.io.File(withEngine, EngineInstaller.SERVER_EXE).delete();
+
+        // RAG 모델도 있으면 받지 않는다: 정해진 이름 우선, 없으면 다른 양자화의 Qwen3-Embedding
+        java.io.File other = new java.io.File(withEngine, "Qwen3-Embedding-0.6B-f16.gguf");
+        other.createNewFile();
+        check("RAG 모델 찾기: 다른 양자화도 씀", other.equals(
+                EngineInstaller.findEmbeddingModel("", noEngine.getPath(), withEngine.getPath())));
+        java.io.File exact = new java.io.File(noEngine, EngineInstaller.EMBED_MODEL);
+        exact.createNewFile();
+        check("RAG 모델 찾기: 앞 폴더의 정해진 이름이 먼저", exact.equals(
+                EngineInstaller.findEmbeddingModel(noEngine.getPath(), withEngine.getPath())));
+        exact.delete();
+        other.delete();
+        check("RAG 모델 찾기: 없으면 null(→ 받는다)", EngineInstaller.findEmbeddingModel(noEngine.getPath(), null) == null);
         withEngine.delete();
         noEngine.delete();
 

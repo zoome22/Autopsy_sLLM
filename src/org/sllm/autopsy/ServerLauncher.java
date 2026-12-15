@@ -15,7 +15,7 @@ import java.util.function.Consumer;
 
 /**
  * llama.cpp 의 llama-server.exe 를 Autopsy 안에서 직접 띄운다. 대화용({@link #CHAT})과
- * 의미 검색용 임베딩({@link #EMBED}) 두 개를 각각 하나씩 관리하며, Autopsy 가 끝나면 함께 끝낸다.
+ * RAG용 임베딩({@link #EMBED}) 두 개를 각각 하나씩 관리하며, Autopsy 가 끝나면 함께 끝낸다.
  */
 final class ServerLauncher {
 
@@ -106,7 +106,7 @@ final class ServerLauncher {
             if (code == 200) {
                 return;
             }
-            progress.accept((embedding ? "의미 검색 모델 불러오는 중" : "모델 불러오는 중 (" + modelFile + ")")
+            progress.accept((embedding ? "RAG 모델 불러오는 중" : "모델 불러오는 중 (" + modelFile + ")")
                     + ".".repeat(1 + dots++ % 3));
             Thread.sleep(1000);
         }

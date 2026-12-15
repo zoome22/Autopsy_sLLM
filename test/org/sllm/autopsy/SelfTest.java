@@ -215,6 +215,19 @@ public final class SelfTest {
         check("기타 아티팩트가 있으면 날짜 질문은 timeline",
                 hasCall(a.prefetch("3월 11일 밤에 뭐 했어?"), "timeline", "2024-03-11 18:00"));
 
+        // 근거 아티팩트: 도구가 보여 준 행 중 답변에 시각 + 값이 함께 나온 것
+        List<Evidence.Item> ev = a.evidence("2024-03-11 21:00 에 SanDisk Cruzer 가 연결되었고, 23:45 에 CCLEANER64.EXE 를 실행했습니다.");
+        check("근거: USB · 실행 기록 ID", ev.stream().anyMatch(e -> e.artifactId == 104)
+                && ev.stream().anyMatch(e -> e.artifactId == 101));
+        check("근거: 언급 안 한 실행(23:50)은 빠짐", ev.stream().noneMatch(e -> e.artifactId == 102));
+        check("근거: 시각만 같고 값이 다르면 빠짐", a.evidence("23:45 에 메모장을 열었습니다").isEmpty());
+        a.runTool("search_records", "{\"host\":\"naver.com\"}");
+        List<Evidence.Item> nav = a.evidence("3월 5일 09:30 에 NAVER 에 접속했습니다.");
+        check("근거: 날짜가 나오면 그 날 행만(매일 09:30 naver 중 1건)", nav.size() == 1);
+        check("근거: 웹 기록도 ID 가 붙음", !nav.isEmpty() && nav.get(0).label.equals("Web History"));
+        a.resetEvidence();
+        check("새 대화면 근거 후보를 비움", a.evidence("3월 5일 09:30 에 NAVER").isEmpty());
+
         BrowsingAnalysis onlyOther = new BrowsingAnalysis(new ArrayList<>(), otherSample(), KST);
         check("웹 기록 없이 기타 아티팩트만 있어도 동작", onlyOther.systemPrompt(null).contains("(prog_run)")
                 && onlyOther.runTool("search_artifacts", "{}").contains("일치 5건"));

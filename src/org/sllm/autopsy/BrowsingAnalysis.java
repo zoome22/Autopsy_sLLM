@@ -59,6 +59,8 @@ final class BrowsingAnalysis {
     /** 의미 검색 색인. 이 PC 실행에서 색인을 만들기 시작하면 붙는다(null 이면 도구도 없음). */
     volatile SemanticIndex semantic;
     private final ZoneId zone;
+    /** 이번 대화에서 도구가 모델에게 보여 준 행(WebRecord · CaseRecord). 답변의 근거 아티팩트를 고를 때 쓴다. */
+    private final Set<Object> shown = Collections.synchronizedSet(new LinkedHashSet<>());
 
     BrowsingAnalysis(List<WebRecord> input, ZoneId zone) {
         this(input, Collections.emptyList(), zone);
@@ -147,6 +149,28 @@ final class BrowsingAnalysis {
             b.append(b.length() == 0 ? "" : " · ").append(others.inventory());
         }
         return b.length() == 0 ? "(없음)" : b.toString();
+    }
+
+    // ------------------------------------------------------------ 근거 아티팩트
+
+    private void show(Object r) {
+        if (shown.size() < 20_000) {
+            shown.add(r);
+        }
+    }
+
+    /** 새 대화를 시작하면 지운다. */
+    void resetEvidence() {
+        shown.clear();
+    }
+
+    /** 답변이 가리키는 아티팩트(이번 대화에서 도구가 보여 준 행 중에서). */
+    List<Evidence.Item> evidence(String answer) {
+        List<Object> snap;
+        synchronized (shown) {
+            snap = new ArrayList<>(shown);
+        }
+        return Evidence.match(answer, snap, digest::time);
     }
 
     // ------------------------------------------------------------ 지시문
@@ -673,6 +697,7 @@ final class BrowsingAnalysis {
     }
 
     private String formatRecord(int n, WebRecord r) {
+        show(r);
         StringBuilder o = new StringBuilder();
         o.append(n).append(". [").append(r.kind.key).append("] ").append(r.time > 0 ? digest.time(r.time) : "(시각 없음)");
         if (!r.browser.isEmpty()) {
@@ -741,6 +766,7 @@ final class BrowsingAnalysis {
             long first = 0;
             long last = 0;
             for (int i : rs) {
+                show(records.get(i));
                 long t = records.get(i).time;
                 if (t > 0) {
                     first = first == 0 ? t : Math.min(first, t);
@@ -783,6 +809,7 @@ final class BrowsingAnalysis {
         long first = 0;
         long last = 0;
         for (int i : rs) {
+            show(others.records.get(sem.otherIndex(i)));
             long t = others.records.get(sem.otherIndex(i)).time;
             if (t > 0) {
                 first = first == 0 ? t : Math.min(first, t);
@@ -875,6 +902,7 @@ final class BrowsingAnalysis {
         int shown = Math.min(hits.size(), limit);
         o.append(" — ").append(desc ? "최신순" : "시각순").append(' ').append(shown).append("건 표시\n");
         for (int i = 0; i < shown; i++) {
+            show(hits.get(i));
             String line = others.format(i + 1, hits.get(i));
             if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
                 o.append("… 결과가 길어 ").append(i).append("건에서 잘랐습니다. 조건을 좁혀 다시 조회하세요.\n");
@@ -942,6 +970,9 @@ final class BrowsingAnalysis {
         int n = 0;
         for (Object x : picked) {
             n++;
+            if (x instanceof CaseRecord) {
+                show(x);
+            }
             String line = x instanceof WebRecord ? formatRecord(n, (WebRecord) x) : others.format(n, (CaseRecord) x);
             if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
                 o.append("… 결과가 길어 ").append(n - 1).append("건에서 잘랐습니다. 시간을 좁혀 다시 조회하세요.\n");
@@ -979,6 +1010,9 @@ final class BrowsingAnalysis {
                     : r.url.isEmpty() || r.kind == WebRecord.Kind.COOKIE ? r.text : r.text + " | " + r.url;
             if (!sample.isEmpty() && sm.size() < 8) {
                 sm.add(clip(sample, 200));
+            }
+            if (s[0] <= 50) {
+                show(r);
             }
         }
         if (stat.isEmpty()) {

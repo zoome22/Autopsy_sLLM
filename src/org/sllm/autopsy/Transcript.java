@@ -1,10 +1,16 @@
 package org.sllm.autopsy;
 
 import java.awt.Color;
+import java.awt.Cursor;
 import java.awt.Insets;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.util.List;
+import java.util.function.LongConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.swing.JTextPane;
+import javax.swing.text.AttributeSet;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.SimpleAttributeSet;
 import javax.swing.text.StyleConstants;
@@ -23,10 +29,64 @@ final class Transcript {
     private final JTextPane pane = new JTextPane();
     private final StyledDocument doc = pane.getStyledDocument();
     private int answerStart = -1;
+    /** 근거 아티팩트 줄에 붙이는 속성 키(값은 artifact ID). */
+    private static final Object ARTIFACT = new Object();
+    private LongConsumer onArtifact = id -> { };
 
     Transcript() {
         pane.setEditable(false);
         pane.setMargin(new Insets(8, 10, 8, 10));
+        MouseAdapter links = new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                Long id = artifactAt(e);
+                if (id != null) {
+                    onArtifact.accept(id);
+                }
+            }
+
+            @Override
+            public void mouseMoved(MouseEvent e) {
+                pane.setCursor(artifactAt(e) != null ? Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                        : Cursor.getPredefinedCursor(Cursor.TEXT_CURSOR));
+            }
+        };
+        pane.addMouseListener(links);
+        pane.addMouseMotionListener(links);
+    }
+
+    /** 근거 아티팩트 줄을 누르면 부를 것. */
+    void onArtifact(LongConsumer handler) {
+        onArtifact = handler;
+    }
+
+    private Long artifactAt(MouseEvent e) {
+        int pos = pane.viewToModel2D(e.getPoint());
+        if (pos < 0 || pos >= doc.getLength()) {
+            return null;
+        }
+        AttributeSet a = doc.getCharacterElement(pos).getAttributes();
+        Object v = a.getAttribute(ARTIFACT);
+        return v instanceof Long ? (Long) v : null;
+    }
+
+    /** 답변 밑에 근거 아티팩트 목록. 줄을 누르면 onArtifact 가 불린다. */
+    void evidence(List<Evidence.Item> items) {
+        if (items.isEmpty()) {
+            return;
+        }
+        newBlock();
+        append(Kind.SYSTEM, "근거 아티팩트 " + items.size() + "건 — 누르면 Autopsy 에서 그 항목을 엽니다\n");
+        for (Evidence.Item it : items) {
+            insert("  ", style(Kind.TOOL));
+            SimpleAttributeSet a = style(Kind.TOOL);
+            StyleConstants.setForeground(a, new Color(0x1F, 0x5F, 0xBF));
+            StyleConstants.setUnderline(a, true);
+            a.addAttribute(ARTIFACT, it.artifactId);
+            insert("[" + it.label + "] " + it.text, a);
+            insert("\n", style(Kind.TOOL));
+        }
+        pane.setCaretPosition(doc.getLength());
     }
 
     JTextPane component() {

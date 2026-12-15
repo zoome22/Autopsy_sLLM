@@ -42,6 +42,8 @@ import org.openide.windows.WindowManager;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.TimeZoneUtils;
+import org.sleuthkit.autopsy.directorytree.DirectoryTreeTopComponent;
+import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.Content;
 import org.sleuthkit.datamodel.TskCoreException;
 
@@ -97,6 +99,8 @@ public final class AgentTopComponent extends TopComponent {
     private final Map<Long, BrowsingAnalysis> analyses = new HashMap<>(); // 데이터 소스별(전체=-1)
     private boolean inReasoning;
     private boolean gotAnswer;
+    /** 이번 질문에 받은 답변 글(근거 아티팩트를 고를 때 쓴다). */
+    private final StringBuilder answerText = new StringBuilder();
 
     private final PropertyChangeListener caseListener = evt -> {
         if (evt.getNewValue() == null) { // 케이스 닫힘
@@ -228,6 +232,7 @@ public final class AgentTopComponent extends TopComponent {
         add(north, BorderLayout.NORTH);
 
         add(new JScrollPane(transcript.component()), BorderLayout.CENTER);
+        transcript.onArtifact(this::openArtifact);
 
         quickPanel.add(new JLabel("예시:"));
         for (String q : QUICK) {
@@ -283,6 +288,9 @@ public final class AgentTopComponent extends TopComponent {
         newChatButton.addActionListener(e -> {
             if (agent != null && state == State.READY) {
                 agent.reset();
+                if (analysis != null) {
+                    analysis.resetEvidence();
+                }
                 transcript.block(Transcript.Kind.SYSTEM, "── 새 대화 ──");
             }
         });
@@ -646,6 +654,7 @@ public final class AgentTopComponent extends TopComponent {
         transcript.user(q);
         inReasoning = false;
         gotAnswer = false;
+        answerText.setLength(0);
         setState(State.GENERATING);
         status(AMBER, "답변 만드는 중…", null, null);
         final boolean useThinking = thinking.isSelected();
@@ -675,6 +684,7 @@ public final class AgentTopComponent extends TopComponent {
                     if (!t.trim().isEmpty()) {
                         gotAnswer = true;
                     }
+                    answerText.append(t);
                     transcript.answerToken(t);
                 });
             }
@@ -717,6 +727,8 @@ public final class AgentTopComponent extends TopComponent {
                         transcript.block(Transcript.Kind.SYSTEM, "(중지했습니다)");
                     } else if (!gotAnswer) {
                         transcript.block(Transcript.Kind.SYSTEM, "(모델이 빈 답을 냈습니다. 질문을 바꾸거나 다른 모델로 물어보세요)");
+                    } else if (analysis != null) {
+                        transcript.evidence(analysis.evidence(answerText.toString()));
                     }
                 } catch (Exception ex) {
                     Throwable t = ex.getCause() == null ? ex : ex.getCause();
@@ -729,6 +741,34 @@ public final class AgentTopComponent extends TopComponent {
                     }
                 }
                 showReady(String.format("마지막 답변 %.1f초", (System.currentTimeMillis() - started) / 1000.0));
+            }
+        }.execute();
+    }
+
+    /** 근거 아티팩트를 Autopsy 트리에서 연다(결과 목록에서 그 행이 선택된다). */
+    private void openArtifact(long artifactId) {
+        new SwingWorker<BlackboardArtifact, Void>() {
+            @Override
+            protected BlackboardArtifact doInBackground() throws Exception {
+                return Case.getCurrentCaseThrows().getSleuthkitCase().getArtifactByArtifactId(artifactId);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    BlackboardArtifact art = get();
+                    if (art == null) {
+                        transcript.block(Transcript.Kind.ERROR, "그 아티팩트를 케이스에서 찾지 못했습니다(ID " + artifactId + ").");
+                        return;
+                    }
+                    DirectoryTreeTopComponent tree = DirectoryTreeTopComponent.findInstance();
+                    tree.viewArtifact(art);
+                    tree.requestActive();
+                } catch (Exception ex) {
+                    Throwable t = ex.getCause() == null ? ex : ex.getCause();
+                    LOG.log(Level.WARNING, "sLLM: open artifact failed", t);
+                    transcript.block(Transcript.Kind.ERROR, "Autopsy 에서 열지 못했습니다: " + t.getMessage());
+                }
             }
         }.execute();
     }

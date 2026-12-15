@@ -46,7 +46,7 @@ if ($Test) {
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     New-Item -ItemType Directory -Force $out | Out-Null
     $pkg = Join-Path $src 'org\sllm\autopsy'
-    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex', 'CaseRecord', 'OtherArtifacts') |
+    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex', 'CaseRecord', 'OtherArtifacts', 'Evidence') |
         ForEach-Object { Join-Path $pkg "$_.java" }
     $files += Join-Path $root 'test\org\sllm\autopsy\SelfTest.java'
     & (Find-Jdk 'javac') -encoding UTF-8 --release 17 -nowarn -d $out @files
@@ -88,7 +88,9 @@ $cp = @(
     (Find-Jar 'org-openide-util-lookup'),
     (Find-Jar 'org-openide-util-ui'),
     (Find-Jar 'org-openide-windows'),
-    (Find-Jar 'org-openide-awt')
+    (Find-Jar 'org-openide-awt'),
+    # 컴파일에만 필요(DirectoryTreeTopComponent 의 상위 타입). 실행 때는 core 모듈이 불러 온다.
+    (Find-Jar 'org-openide-explorer')
 ) -join ';'
 
 # ---- 의존 모듈의 실제 버전을 manifest 에 쓴다(설치본보다 높게 쓰면 로딩이 안 된다)

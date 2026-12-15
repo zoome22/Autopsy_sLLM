@@ -11,9 +11,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 답변의 근거가 된 아티팩트 고르기. 이번 대화에서 도구가 모델에게 보여 준 행 중, 답변에 그 행의 시각(HH:mm)과
- * 그 행만의 값(파일 이름 · 도메인 · 검색어 · 프로그램 이름 등)이 함께 나온 것을 고른다. 모델에게 출처를 달게 하지 않고
- * 코드가 맞춰 보므로, 작은 모델이 출처 표기를 빼먹거나 지어내도 영향이 없다.
+ * 답변의 근거가 된 아티팩트 고르기. 이번 대화에서 도구가 모델에게 보여 준 행 중에서 고른다.
+ * <ol>
+ * <li>답변에 그 행의 시각(HH:mm)과 값(도메인 · 검색어 · 파일 이름 · 프로그램 이름 등)이 함께 나온 행.</li>
+ * <li>시각이 없어도 그 행만 가리키는 값(검색어 · 파일 이름 · 제목 · 프로그램 이름 · 경로)이 나온 행. 같은 값은 3건까지.
+ * 도메인처럼 여러 행이 함께 쓰는 값은 시각 없이는 근거로 보지 않는다.</li>
+ * </ol>
+ * 모델에게 출처를 달게 하지 않고 코드가 맞춰 보므로, 작은 모델이 출처 표기를 빼먹거나 지어내도 영향이 없다.
  */
 final class Evidence {
 
@@ -32,6 +36,8 @@ final class Evidence {
     }
 
     static final int MAX_ITEMS = 20;
+    /** 시각 없이 같은 값으로 고르는 행의 수. */
+    private static final int PER_VALUE = 3;
     private static final Pattern WORD = Pattern.compile("[a-z0-9][a-z0-9._-]{3,}");
     private static final Pattern ISO_DATE = Pattern.compile("\\d{4}-(\\d{2})-(\\d{2})");
     private static final Pattern KO_DATE = Pattern.compile("(\\d{1,2})\\s*월\\s*(\\d{1,2})\\s*일");
@@ -52,6 +58,7 @@ final class Evidence {
         Set<String> dates = datesIn(a);
         List<Item> out = new ArrayList<>();
         Set<Long> seen = new LinkedHashSet<>();
+        Set<String> covered = new java.util.HashSet<>(); // 시각까지 맞은 행이 이미 있는 값
         for (Object o : shown) {
             long time = o instanceof WebRecord ? ((WebRecord) o).time : ((CaseRecord) o).time;
             long id = o instanceof WebRecord ? ((WebRecord) o).artifactId : ((CaseRecord) o).artifactId;
@@ -77,6 +84,30 @@ final class Evidence {
             }
             seen.add(id);
             out.add(o instanceof WebRecord ? item((WebRecord) o, stamp) : item((CaseRecord) o, stamp));
+            for (String t : strongTokens(o)) {
+                if (a.contains(t)) {
+                    covered.add(t);
+                }
+            }
+        }
+        // 시각 없이 그 행만의 값으로(예: "'한워드' 를 검색" · "setup.exe 를 받음")
+        java.util.Map<String, Integer> perValue = new java.util.HashMap<>();
+        for (Object o : shown) {
+            long time = o instanceof WebRecord ? ((WebRecord) o).time : ((CaseRecord) o).time;
+            long id = o instanceof WebRecord ? ((WebRecord) o).artifactId : ((CaseRecord) o).artifactId;
+            if (seen.contains(id)) {
+                continue;
+            }
+            for (String t : strongTokens(o)) {
+                if (!a.contains(t) || covered.contains(t) || perValue.getOrDefault(t, 0) >= PER_VALUE) {
+                    continue;
+                }
+                perValue.merge(t, 1, Integer::sum);
+                seen.add(id);
+                String stamp = time > 0 ? fmt.apply(time) : "(시각 없음)";
+                out.add(o instanceof WebRecord ? item((WebRecord) o, stamp) : item((CaseRecord) o, stamp));
+                break;
+            }
         }
         out.sort((x, y) -> Long.compare(x.time, y.time));
         return out.size() > MAX_ITEMS ? new ArrayList<>(out.subList(0, MAX_ITEMS)) : out;
@@ -94,6 +125,56 @@ final class Evidence {
             s.add(String.format(Locale.ROOT, "%02d-%02d", Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2))));
         }
         return s;
+    }
+
+    /**
+     * 시각 없이도 그 행을 가리킨다고 볼 수 있는 값들(소문자): 검색어 · 받은 파일 이름 · 제목 · 기타 아티팩트의 값.
+     * 도메인 · 쿠키 · 캐시는 여러 행이 함께 써서 넣지 않는다.
+     */
+    static Set<String> strongTokens(Object o) {
+        Set<String> t = new LinkedHashSet<>();
+        if (o instanceof WebRecord) {
+            WebRecord r = (WebRecord) o;
+            String text = r.text.toLowerCase(Locale.ROOT).trim();
+            switch (r.kind) {
+                case SEARCH:
+                    if (text.length() >= 3 && text.length() <= 60) {
+                        t.add(text);
+                    }
+                    break;
+                case DOWNLOAD: {
+                    String name = text.substring(Math.max(text.lastIndexOf('\\'), text.lastIndexOf('/')) + 1);
+                    if (name.length() >= 4) {
+                        t.add(name);
+                    }
+                    break;
+                }
+                case HISTORY:
+                case BOOKMARK:
+                    if (text.length() >= 6 && text.length() <= 80) {
+                        t.add(text);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } else {
+            for (String v : ((CaseRecord) o).fields.values()) {
+                String s = v.toLowerCase(Locale.ROOT).trim();
+                if (s.matches("[0-9.,:\\- ]+")) {
+                    continue;
+                }
+                if (s.length() >= 4 && s.length() <= 60) {
+                    t.add(s);
+                }
+                String name = s.substring(Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')) + 1);
+                if (name.length() >= 4 && !name.equals(s)) {
+                    t.add(name);
+                }
+            }
+        }
+        t.removeIf(STOP::contains);
+        return t;
     }
 
     /** 그 행을 가리킨다고 볼 수 있는 값들(소문자). */

@@ -159,6 +159,11 @@ final class BrowsingAnalysis {
         }
     }
 
+    /** 지금까지 도구가 보여 준 행 수(이번 질문에서 조회가 있었는지 볼 때 쓴다). */
+    int shownCount() {
+        return shown.size();
+    }
+
     /** 새 대화를 시작하면 지운다. */
     void resetEvidence() {
         shown.clear();

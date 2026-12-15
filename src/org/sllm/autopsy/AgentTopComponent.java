@@ -655,6 +655,8 @@ public final class AgentTopComponent extends TopComponent {
         inReasoning = false;
         gotAnswer = false;
         answerText.setLength(0);
+        final BrowsingAnalysis data = analysis;
+        final int shownBefore = data == null ? 0 : data.shownCount();
         setState(State.GENERATING);
         status(AMBER, "답변 만드는 중…", null, null);
         final boolean useThinking = thinking.isSelected();
@@ -727,8 +729,17 @@ public final class AgentTopComponent extends TopComponent {
                         transcript.block(Transcript.Kind.SYSTEM, "(중지했습니다)");
                     } else if (!gotAnswer) {
                         transcript.block(Transcript.Kind.SYSTEM, "(모델이 빈 답을 냈습니다. 질문을 바꾸거나 다른 모델로 물어보세요)");
-                    } else if (analysis != null) {
-                        transcript.evidence(analysis.evidence(answerText.toString()));
+                    } else if (data != null) {
+                        List<Evidence.Item> ev = data.evidence(answerText.toString());
+                        if (!ev.isEmpty()) {
+                            transcript.evidence(ev);
+                        } else if (data.shownCount() == shownBefore) {
+                            transcript.block(Transcript.Kind.REASONING, "근거 아티팩트 없음 — 기록을 조회하지 않고 미리 계산한 "
+                                    + "집계(전체 통계)로 답했습니다. 개별 기록을 보려면 사이트 · 날짜 · 검색어를 넣어 물어보세요.");
+                        } else {
+                            transcript.block(Transcript.Kind.REASONING, "근거 아티팩트 없음 — 답에 조회한 기록의 시각이나 "
+                                    + "값(검색어 · 파일 이름 · 프로그램 이름 등)이 나오지 않았습니다.");
+                        }
                     }
                 } catch (Exception ex) {
                     Throwable t = ex.getCause() == null ? ex : ex.getCause();

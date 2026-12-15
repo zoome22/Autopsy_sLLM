@@ -252,6 +252,14 @@ public final class SelfTest {
         a.resetEvidence();
         check("새 대화면 근거 후보를 비움", a.evidence("3월 5일 09:30 에 NAVER").isEmpty());
 
+        // 시각 없이도: 검색어 · 파일 이름처럼 그 행만의 값이면 근거(host_activity 처럼 시각을 안 주는 도구 결과)
+        a.runTool("host_activity", "{\"host\":\"google.com\"}");
+        List<Evidence.Item> terms = a.evidence("'ccleaner 사용법' 과 'mega 업로드 방법' 을 검색한 기록이 있습니다.");
+        check("근거: 시각 없이 검색어로", terms.stream().filter(e -> e.label.equals("Web Search")).count() == 2);
+        check("근거: 도메인만으로는 근거 아님", a.evidence("google.com 을 가장 많이 썼습니다.").isEmpty());
+        check("근거: 조회 수 기록", a.shownCount() > 0);
+        a.resetEvidence();
+
         BrowsingAnalysis onlyOther = new BrowsingAnalysis(new ArrayList<>(), otherSample(), KST);
         check("웹 기록 없이 기타 아티팩트만 있어도 동작", onlyOther.systemPrompt(null).contains("(prog_run)")
                 && onlyOther.runTool("search_artifacts", "{}").contains("일치 5건"));

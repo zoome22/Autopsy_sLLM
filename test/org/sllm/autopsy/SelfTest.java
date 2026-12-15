@@ -62,6 +62,7 @@ public final class SelfTest {
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));
 
         semantic(a);
+        others();
 
         if (args.length > 0 && !args[0].isEmpty()) {
             live(a, args[0]);
@@ -155,7 +156,7 @@ public final class SelfTest {
         java.io.File cache = java.io.File.createTempFile("sllm-sem", ".bin");
         cache.delete();
         idx.build(SelfTest::fakeEmbed, cache, "fake", m -> { });
-        List<SemanticIndex.Hit> hits = idx.search("ccleaner", null, 5);
+        List<SemanticIndex.Hit> hits = idx.search("ccleaner", (String) null, 5);
         check("의미 검색 1등이 ccleaner 기록", !hits.isEmpty() && idx.doc(hits.get(0).doc).contains("ccleaner"));
         check("같은 제목 · 도메인은 한 문서(naver 11일치 방문 → 1종)",
                 countDocs(idx, "naver.com") == 1 && idx.rows(firstDoc(idx, "naver.com")).length > 1);
@@ -177,6 +178,76 @@ public final class SelfTest {
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("'정리해줘' 는 의미 검색 안 함", a.prefetch("검색어를 정리해줘").isEmpty());
         a.semantic = null;
+    }
+
+    /** 브라우저 밖 아티팩트: 개요 · 종류 찾기 · 검색 · 타임라인 · 룰 · 선조회 · 의미 검색. */
+    private static void others() throws Exception {
+        check("기타 아티팩트가 없으면 새 도구도 없음", !new BrowsingAnalysis(sample(), KST).toolDefinitions().toString()
+                .contains("search_artifacts"));
+
+        BrowsingAnalysis a = new BrowsingAnalysis(sample(), otherSample(), KST);
+        check("인벤토리에 기타 종류", a.inventory().contains("기타 3종 5건"));
+        String sys = a.systemPrompt(null);
+        check("지시문에 종류별 개요", sys.contains("[기타 아티팩트]") && sys.contains("(prog_run) 3건")
+                && !sys.contains("{others}"));
+        check("직접 만든 지시문에도 개요가 붙음", a.systemPrompt("나만의 지시문 {digest}").contains("device_attached"));
+        check("도구 목록에 search_artifacts · timeline", a.toolDefinitions().toString().contains("search_artifacts")
+                && a.toolDefinitions().toString().contains("name=timeline"));
+
+        String usb = a.runTool("search_artifacts", "{\"type\":\"device_attached\"}");
+        check("search_artifacts 종류로 찾기(USB)", usb.contains("일치 1건") && usb.contains("SanDisk"));
+        String run = a.runTool("search_artifacts", "{\"type\":\"Run Programs\",\"keyword\":\"ccleaner\"}");
+        check("표시 이름 + 키워드", run.contains("일치 2건") && run.contains("CCLEANER64.EXE"));
+        check("모르는 종류면 있는 종류를 알려 줌",
+                a.runTool("search_artifacts", "{\"type\":\"zzz\"}").contains("prog_run"));
+
+        String tl = a.runTool("timeline", "{\"time_from\":\"2024-03-11 23:00\",\"time_to\":\"2024-03-11 23:59\"}");
+        check("timeline 이 웹과 실행 기록을 함께 시각순으로",
+                tl.contains("ccsetup624.exe") && tl.contains("CCLEANER64.EXE")
+                && tl.indexOf("ccsetup624.exe") < tl.indexOf("CCLEANER64.EXE"));
+        check("timeline 은 쿠키를 뺌", !a.runTool("timeline",
+                "{\"time_from\":\"2024-03-11 22:24\",\"time_to\":\"2024-03-11 22:26\"}").contains("sid"));
+        check("timeline 에 시간 없으면 오류", a.runTool("timeline", "{}").startsWith("Error"));
+        check("SYS-001 안티포렌식 도구 실행", a.report().contains("SYS-001") && a.report().contains("CCLEANER64"));
+
+        check("USB 질문 → USB 종류 선조회", hasCall(a.prefetch("USB 꽂은 적 있어?"), "search_artifacts", "device_attached"));
+        check("'CCleaner 실행' → 실행 기록 + 키워드", hasCall(a.prefetch("CCleaner 실행한 적 있어?"), "search_artifacts", "ccleaner"));
+        check("기타 아티팩트가 있으면 날짜 질문은 timeline",
+                hasCall(a.prefetch("3월 11일 밤에 뭐 했어?"), "timeline", "2024-03-11 18:00"));
+
+        BrowsingAnalysis onlyOther = new BrowsingAnalysis(new ArrayList<>(), otherSample(), KST);
+        check("웹 기록 없이 기타 아티팩트만 있어도 동작", onlyOther.systemPrompt(null).contains("(prog_run)")
+                && onlyOther.runTool("search_artifacts", "{}").contains("일치 5건"));
+
+        SemanticIndex idx = new SemanticIndex(a.records, a.others.records);
+        idx.build(SelfTest::fakeEmbed, null, "fake", m -> { });
+        a.semantic = idx;
+        String sem = a.runTool("semantic_search", "{\"query\":\"sandisk usb\",\"artifact\":\"other\"}");
+        check("의미 검색이 기타 아티팩트도 찾음", sem.contains("SanDisk") && sem.contains("device_attached"));
+        check("의미 검색 종류 목록에 other", a.toolDefinitions().toString().contains("other"));
+        a.semantic = null;
+    }
+
+    private static List<CaseRecord> otherSample() {
+        List<CaseRecord> r = new ArrayList<>();
+        r.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 23, 45), "Program Name", "CCLEANER64.EXE",
+                "C:/Windows/Prefetch/CCLEANER64.EXE-1A2B.pf", 101));
+        r.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 23, 50), "Program Name", "CCLEANER64.EXE",
+                "C:/Windows/Prefetch/CCLEANER64.EXE-1A2B.pf", 102));
+        r.add(other("TSK_PROG_RUN", "Run Programs", at(3, 5, 10, 0), "Program Name", "NOTEPAD.EXE",
+                "C:/Windows/Prefetch/NOTEPAD.EXE-9F.pf", 103));
+        r.add(other("TSK_DEVICE_ATTACHED", "USB Device Attached", at(3, 11, 21, 0), "Device Make", "SanDisk Cruzer",
+                "C:/Windows/System32/config/SYSTEM", 104));
+        r.add(other("TSK_INSTALLED_PROG", "Installed Programs", at(3, 11, 23, 44), "Program Name", "CCleaner 6.24",
+                "C:/Windows/System32/config/SOFTWARE", 105));
+        return r;
+    }
+
+    private static CaseRecord other(String type, String label, long time, String field, String value, String source,
+            long id) {
+        Map<String, String> f = new java.util.LinkedHashMap<>();
+        f.put(field, value);
+        return new CaseRecord(type, label, time, "Date/Time", f, new java.util.LinkedHashMap<>(), source, id);
     }
 
     private static float[][] fakeEmbed(List<String> texts) {

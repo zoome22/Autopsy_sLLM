@@ -46,7 +46,7 @@ if ($Test) {
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     New-Item -ItemType Directory -Force $out | Out-Null
     $pkg = Join-Path $src 'org\sllm\autopsy'
-    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex') |
+    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex', 'CaseRecord', 'OtherArtifacts') |
         ForEach-Object { Join-Path $pkg "$_.java" }
     $files += Join-Path $root 'test\org\sllm\autopsy\SelfTest.java'
     & (Find-Jdk 'javac') -encoding UTF-8 --release 17 -nowarn -d $out @files

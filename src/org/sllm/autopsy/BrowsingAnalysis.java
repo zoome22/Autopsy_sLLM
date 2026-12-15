@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -51,6 +52,8 @@ final class BrowsingAnalysis {
 
     final List<WebRecord> records;
     final BrowsingDigest digest;
+    /** 브라우저 밖 아티팩트(프로그램 실행 · USB · 설치 · 최근 문서 · 메일 등). 비어 있으면 관련 도구도 없다. */
+    final OtherArtifacts others;
     final List<Finding> findings = new ArrayList<>();
     final List<String> limits = new ArrayList<>();
     /** 의미 검색 색인. 이 PC 실행에서 색인을 만들기 시작하면 붙는다(null 이면 도구도 없음). */
@@ -58,12 +61,17 @@ final class BrowsingAnalysis {
     private final ZoneId zone;
 
     BrowsingAnalysis(List<WebRecord> input, ZoneId zone) {
+        this(input, Collections.emptyList(), zone);
+    }
+
+    BrowsingAnalysis(List<WebRecord> input, List<CaseRecord> other, ZoneId zone) {
         this.zone = zone;
         List<WebRecord> sorted = new ArrayList<>(input);
         // 시각순. 시각이 없는 행은 뒤로.
         sorted.sort(Comparator.comparingLong((WebRecord r) -> r.time <= 0 ? Long.MAX_VALUE : r.time));
         this.records = Collections.unmodifiableList(sorted);
         this.digest = BrowsingDigest.compute(sorted, zone);
+        this.others = new OtherArtifacts(other, digest::time);
         scan();
     }
 
@@ -71,6 +79,12 @@ final class BrowsingAnalysis {
 
     private void scan() {
         limits.add("Autopsy 방문 기록에는 삭제 표시가 없다 — 기록 삭제 여부를 직접 판정할 수 없다.");
+        List<String> used = others.antiforensicEvidence();
+        if (!used.isEmpty()) {
+            findings.add(new Finding("SYS-001", "중", "안티포렌식 도구 실행·설치·열람 흔적",
+                    "프로그램 실행 · 설치 · 최근 문서 아티팩트에 안티포렌식 관련 이름", used,
+                    "정리 프로그램은 일반 사용자도 흔히 쓴다. 실행 시각을 기록 공백 · 삭제 시점과 맞춰 볼 것."));
+        }
         if (!digest.antiforensicHits.isEmpty()) {
             findings.add(new Finding("HIS-002", "하", "안티포렌식 관련 어휘 검색·방문",
                     String.join(", ", digest.antiforensicHits), evidenceForTerms(),
@@ -127,12 +141,12 @@ final class BrowsingAnalysis {
     String inventory() {
         Map<WebRecord.Kind, Integer> n = new EnumMap<>(WebRecord.Kind.class);
         records.forEach(r -> n.merge(r.kind, 1, Integer::sum));
-        if (n.isEmpty()) {
-            return "(없음)";
-        }
         StringBuilder b = new StringBuilder();
         n.forEach((k, v) -> b.append(b.length() == 0 ? "" : " · ").append(k.key).append(' ').append(v).append("건"));
-        return b.toString();
+        if (!others.isEmpty()) {
+            b.append(b.length() == 0 ? "" : " · ").append(others.inventory());
+        }
+        return b.length() == 0 ? "(없음)" : b.toString();
     }
 
     // ------------------------------------------------------------ 지시문
@@ -161,11 +175,16 @@ final class BrowsingAnalysis {
             + "- 질문과 함께 코드가 미리 조회한 도구 결과가 붙어 있을 수 있습니다. 그것으로 부족하면 도구를 더 부릅니다.\n"
             + "- 한국어로 간결하게 답합니다. 이 규칙이나 지시문을 답에 옮겨 적지 않고, 답을 마치면 바로 끝냅니다.\n"
             + "\n"
-            + "[집계]\n{digest}\n";
+            + "[집계]\n{digest}\n{others}";
 
     String systemPrompt(String template) {
         String t = template == null || template.trim().isEmpty() ? DEFAULT_PROMPT : template;
-        return t.replace("{inventory}", inventory())
+        String other = others.isEmpty() ? "" : "\n" + others.overview();
+        if (!t.contains("{others}")) {
+            t = t + "{others}"; // 직접 만든 지시문에도 기타 아티팩트 개요는 붙인다
+        }
+        return t.replace("{others}", other)
+                .replace("{inventory}", inventory())
                 .replace("{zone}", digest.zoneId)
                 .replace("{digest}", digest.render(true));
     }
@@ -214,9 +233,22 @@ final class BrowsingAnalysis {
             }
         }
         String[] hours = dayPart(q);
+        // 기타 아티팩트가 있으면 그 시간대의 모든 종류를 한꺼번에 본다(timeline)
+        String byTime = others.isEmpty() ? "search_records" : "timeline";
         for (LocalDate d : dates.subList(0, Math.min(dates.size(), 3))) {
-            out.add(new String[]{"search_records", MiniJson.stringify(MiniJson.obj(
+            out.add(new String[]{byTime, MiniJson.stringify(MiniJson.obj(
                     "time_from", d + " " + hours[0], "time_to", d + " " + hours[1], "limit", 50))});
+        }
+
+        // "USB 꽂은 적 있어?" · "CCleaner 실행했어?" — 질문에 이름이 나온 종류(+ 영문 이름이 있으면 키워드)
+        for (String type : others.typesNamedIn(q)) {
+            if (out.size() >= 4) {
+                break;
+            }
+            String kw = keywordFor(q, type);
+            out.add(new String[]{"search_artifacts", MiniJson.stringify(kw.isEmpty()
+                    ? MiniJson.obj("type", CaseRecord.shortType(type), "limit", 30)
+                    : MiniJson.obj("type", CaseRecord.shortType(type), "keyword", kw, "limit", 30))});
         }
 
         // 도메인
@@ -256,7 +288,7 @@ final class BrowsingAnalysis {
             }
             String[] window = named.isEmpty() ? null : aroundWindow(named.get(0));
             if (window != null) {
-                out.add(Math.min(out.size(), 1), new String[]{"search_records", MiniJson.stringify(MiniJson.obj(
+                out.add(Math.min(out.size(), 1), new String[]{byTime, MiniJson.stringify(MiniJson.obj(
                         "time_from", window[0], "time_to", window[1], "order", "asc", "limit", 50))});
             }
         }
@@ -272,6 +304,25 @@ final class BrowsingAnalysis {
             out.add(new String[]{"semantic_search", MiniJson.stringify(MiniJson.obj("query", question.trim()))});
         }
         return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;
+    }
+
+    private static final Pattern Q_WORD = Pattern.compile("[a-z0-9][a-z0-9._-]{2,}");
+
+    /** 질문 속 영문 · 숫자 낱말 중 그 종류의 행에 실제로 나오는 것(예: ccleaner). 없으면 "". */
+    private String keywordFor(String q, String type) {
+        Matcher m = Q_WORD.matcher(q);
+        while (m.find()) {
+            String w = m.group();
+            if (w.equals("usb") || w.equals("lnk") || w.equals("gps") || w.equals("sms") || w.equals("rdp")) {
+                continue; // 종류 이름 자체
+            }
+            for (CaseRecord r : others.records) {
+                if (r.type.equals(type) && r.contains(w)) {
+                    return w;
+                }
+            }
+        }
+        return "";
     }
 
     /** 그 호스트 기록의 처음 · 마지막 시각 앞뒤 30분(현지 시각 "yyyy-MM-dd HH:mm"). 기록이 없으면 null. */
@@ -338,19 +389,24 @@ final class BrowsingAnalysis {
     /** "3월 11일" 의 연도: 그 날짜에 기록이 있는 해, 없으면 마지막 기록의 해. */
     private LocalDate resolveYear(int month, int day) {
         Set<Integer> years = new TreeSet<>(Collections.reverseOrder());
-        for (WebRecord r : records) {
-            if (r.time > 0) {
-                LocalDate d = Instant.ofEpochSecond(r.time).atZone(zone).toLocalDate();
+        long lastTime = digest.lastTime;
+        List<Long> times = new ArrayList<>();
+        records.forEach(r -> times.add(r.time));
+        others.records.forEach(r -> times.add(r.time));
+        for (long t : times) {
+            if (t > 0) {
+                LocalDate d = Instant.ofEpochSecond(t).atZone(zone).toLocalDate();
                 if (d.getMonthValue() == month && d.getDayOfMonth() == day) {
                     years.add(d.getYear());
                 }
+                lastTime = Math.max(lastTime, t);
             }
         }
         int year;
         if (!years.isEmpty()) {
             year = years.iterator().next();
-        } else if (digest.lastTime > 0) {
-            year = Instant.ofEpochSecond(digest.lastTime).atZone(zone).getYear();
+        } else if (lastTime > 0) {
+            year = Instant.ofEpochSecond(lastTime).atZone(zone).getYear();
         } else {
             return null;
         }
@@ -411,17 +467,54 @@ final class BrowsingAnalysis {
                         "Return the deterministic anti-forensic rule engine report (cleaner tools, cross-artifact mismatches, "
                         + "long inactivity gaps) with the alternative benign explanation of each finding.",
                         MiniJson.obj(), MiniJson.arr()));
+        if (!others.isEmpty()) {
+            tools.add(tool("search_artifacts",
+                    "Search non-browser artifacts listed in [기타 아티팩트] (program runs, USB devices, installed "
+                    + "programs, recent documents, e-mail, messages, keyword hits and any other type in the case). "
+                    + "Returns matching rows sorted by time with all their attributes, the total count and the count "
+                    + "per type.",
+                    MiniJson.obj(
+                            "type", MiniJson.obj("type", "string", "description",
+                                    "Type name from [기타 아티팩트] such as prog_run or device_attached. Default any."),
+                            "keyword", MiniJson.obj("type", "string", "description",
+                                    "Case-insensitive text to find in any attribute value or the source file path."),
+                            "time_from", MiniJson.obj("type", "string", "description",
+                                    "Inclusive start, e.g. 2024-03-01 or 2024-03-01 13:00."),
+                            "time_to", MiniJson.obj("type", "string", "description",
+                                    "Inclusive end, e.g. 2024-03-31 or 2024-03-01 18:00."),
+                            "order", MiniJson.obj("type", "string", "enum", MiniJson.arr("asc", "desc"),
+                                    "description", "asc = oldest first (default), desc = newest first."),
+                            "limit", MiniJson.obj("type", "integer", "description", "Rows to return, 1-50. Default 20.")),
+                    MiniJson.arr()));
+            tools.add(tool("timeline",
+                    "Everything that happened in a time range across ALL artifact types (browser and non-browser), "
+                    + "in time order, with the count per type. Use it for 'what happened around/at/on ...' questions. "
+                    + "Cookies and cache are left out. Busy types are sampled so rare events (USB, program runs) still show.",
+                    MiniJson.obj(
+                            "time_from", MiniJson.obj("type", "string", "description",
+                                    "Inclusive start, e.g. 2024-03-11 or 2024-03-11 22:00."),
+                            "time_to", MiniJson.obj("type", "string", "description",
+                                    "Inclusive end, e.g. 2024-03-11 or 2024-03-11 23:59."),
+                            "limit", MiniJson.obj("type", "integer", "description", "Rows to return, 1-50. Default 40.")),
+                    MiniJson.arr("time_from", "time_to")));
+        }
         if (semantic != null) {
+            List<Object> semKinds = MiniJson.arr("any", "history", "search", "download", "bookmark");
+            if (!others.isEmpty()) {
+                semKinds.add("other");
+            }
             tools.add(tool("semantic_search",
-                    "Find browsing records whose meaning is close to a topic or question, even when they share no "
+                    "Find records whose meaning is close to a topic or question, even when they share no "
                     + "keyword (e.g. 'job hunting' finds jobkorea.co.kr, 'file wiping tools' finds CCleaner). "
-                    + "Covers visits, search queries, downloads and bookmarks. Returns candidates ranked by similarity, "
-                    + "not a complete list: confirm counts and times with search_records or host_activity.",
+                    + "Covers visits, search queries, downloads and bookmarks"
+                    + (others.isEmpty() ? "" : ", and non-browser artifacts (artifact=other)")
+                    + ". Returns candidates ranked by similarity, not a complete list: confirm counts and times with "
+                    + (others.isEmpty() ? "search_records or host_activity." : "search_records, host_activity or search_artifacts."),
                     MiniJson.obj(
                             "query", MiniJson.obj("type", "string", "description",
                                     "Topic or question in natural language, any language."),
                             "artifact", MiniJson.obj("type", "string",
-                                    "enum", MiniJson.arr("any", "history", "search", "download", "bookmark"),
+                                    "enum", semKinds,
                                     "description", "Artifact type. Default any."),
                             "limit", MiniJson.obj("type", "integer", "description", "Candidates to return, 1-30. Default 15.")),
                     MiniJson.arr("query")));
@@ -456,6 +549,10 @@ final class BrowsingAnalysis {
                 return clip(report() + "\n" + digest.detectionMaterial(), TOOL_RESULT_LIMIT);
             case "semantic_search":
                 return semanticSearch(args);
+            case "search_artifacts":
+                return others.isEmpty() ? "Error: 브라우저 밖 아티팩트가 없습니다." : searchArtifacts(args);
+            case "timeline":
+                return timeline(args);
             default:
                 return "Error: unknown tool '" + name + "'.";
         }
@@ -611,7 +708,9 @@ final class BrowsingAnalysis {
         if (query.isEmpty()) {
             return "Error: query 를 주세요.";
         }
-        WebRecord.Kind kind = WebRecord.Kind.fromKey(str(args, "artifact").toLowerCase(Locale.ROOT));
+        String artifact = str(args, "artifact").toLowerCase(Locale.ROOT);
+        WebRecord.Kind webKind = WebRecord.Kind.fromKey(artifact);
+        String kind = "other".equals(artifact) ? "other" : webKind == null ? null : webKind.key;
         int limit = 15;
         if (args.get("limit") instanceof Number) {
             limit = ((Number) args.get("limit")).intValue();
@@ -625,10 +724,19 @@ final class BrowsingAnalysis {
         }
         StringBuilder o = new StringBuilder("의미 검색 \"").append(clip(query, 60)).append("\" — 뜻이 가까운 기록 ")
                 .append(hits.size()).append("종. 비슷한 것 위주의 후보이며 전부가 아닙니다. "
-                        + "건수·시각은 search_records·host_activity 로 확인하세요.\n");
+                        + "건수·시각은 search_records·host_activity").append(others.isEmpty() ? "" : "·search_artifacts")
+                .append(" 로 확인하세요.\n");
         int n = 0;
         for (SemanticIndex.Hit h : hits) {
             int[] rs = sem.rows(h.doc);
+            if (sem.isOther(rs[0])) {
+                String line = semanticOtherLine(++n, h, sem, rs);
+                if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
+                    break;
+                }
+                o.append(line);
+                continue;
+            }
             WebRecord r = records.get(rs[0]);
             long first = 0;
             long last = 0;
@@ -665,6 +773,181 @@ final class BrowsingAnalysis {
         }
         if (hits.isEmpty()) {
             o.append("뜻이 가까운 기록을 찾지 못했습니다. 키워드로 search_records 를 써 보세요.\n");
+        }
+        return o.toString();
+    }
+
+    /** 의미 검색 결과 중 브라우저 밖 아티팩트 한 줄. */
+    private String semanticOtherLine(int n, SemanticIndex.Hit h, SemanticIndex sem, int[] rs) {
+        CaseRecord r = others.records.get(sem.otherIndex(rs[0]));
+        long first = 0;
+        long last = 0;
+        for (int i : rs) {
+            long t = others.records.get(sem.otherIndex(i)).time;
+            if (t > 0) {
+                first = first == 0 ? t : Math.min(first, t);
+                last = Math.max(last, t);
+            }
+        }
+        StringBuilder line = new StringBuilder();
+        line.append(n).append(". (").append(String.format(Locale.ROOT, "%.2f", h.score)).append(") [")
+                .append(r.label).append(" · ").append(r.shortType()).append("] ").append(rs.length).append("건");
+        if (first > 0) {
+            line.append(' ').append(digest.time(first));
+            if (last != first) {
+                line.append(" ~ ").append(digest.time(last));
+            }
+        }
+        String doc = sem.doc(h.doc);
+        line.append(" | ").append(clip(doc.substring(doc.indexOf(": ") + 2), 160));
+        if (!r.source.isEmpty()) {
+            line.append(" | 원본 ").append(clip(r.sourceName(), 80));
+        }
+        return line.append('\n').toString();
+    }
+
+    private int limitArg(Map<String, Object> args, int def) {
+        int limit = def;
+        if (args.get("limit") instanceof Number) {
+            limit = ((Number) args.get("limit")).intValue();
+        }
+        return Math.max(1, Math.min(MAX_LIMIT, limit));
+    }
+
+    private String searchArtifacts(Map<String, Object> args) {
+        String typeArg = str(args, "type");
+        Set<String> types = others.typesFor(typeArg);
+        if (types != null && types.isEmpty()) {
+            StringBuilder b = new StringBuilder("'").append(typeArg).append("' 에 맞는 종류가 없습니다. 있는 종류: ");
+            others.stats.stream().limit(40).forEach(st -> b.append(CaseRecord.shortType(st.type)).append(' '));
+            return b.toString().trim() + "\n";
+        }
+        String keyword = str(args, "keyword").toLowerCase(Locale.ROOT);
+        String fromArg = str(args, "time_from");
+        String toArg = str(args, "time_to");
+        Long from = parseTime(fromArg, false);
+        Long to = parseTime(toArg, true);
+        if ((!fromArg.isEmpty() && from == null) || (!toArg.isEmpty() && to == null)) {
+            return "Error: time_from / time_to 는 2024-03-01 또는 2024-03-01 13:00 형식으로 주세요.";
+        }
+        boolean desc = "desc".equalsIgnoreCase(str(args, "order"));
+        int limit = limitArg(args, DEFAULT_LIMIT);
+
+        List<CaseRecord> hits = new ArrayList<>();
+        Map<String, Integer> perType = new LinkedHashMap<>();
+        for (CaseRecord r : others.records) {
+            if (types != null && !types.contains(r.type)) {
+                continue;
+            }
+            if (!r.contains(keyword)) {
+                continue;
+            }
+            if ((from != null || to != null)
+                    && (r.time <= 0 || (from != null && r.time < from) || (to != null && r.time > to))) {
+                continue;
+            }
+            hits.add(r);
+            perType.merge(r.label, 1, Integer::sum);
+        }
+        if (desc) {
+            Collections.reverse(hits);
+        }
+        StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
+        if (hits.isEmpty()) {
+            o.append(". 조건: type=").append(typeArg.isEmpty() ? "any" : typeArg);
+            if (!keyword.isEmpty()) {
+                o.append(", keyword=").append(keyword);
+            }
+            if (!fromArg.isEmpty()) {
+                o.append(", from=").append(fromArg);
+            }
+            if (!toArg.isEmpty()) {
+                o.append(", to=").append(toArg);
+            }
+            return o.append('\n').toString();
+        }
+        if (perType.size() > 1) {
+            o.append(" (종류별 ");
+            perType.forEach((k, v) -> o.append(k).append(' ').append(v).append(" · "));
+            o.setLength(o.length() - 3);
+            o.append(')');
+        }
+        int shown = Math.min(hits.size(), limit);
+        o.append(" — ").append(desc ? "최신순" : "시각순").append(' ').append(shown).append("건 표시\n");
+        for (int i = 0; i < shown; i++) {
+            String line = others.format(i + 1, hits.get(i));
+            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
+                o.append("… 결과가 길어 ").append(i).append("건에서 잘랐습니다. 조건을 좁혀 다시 조회하세요.\n");
+                break;
+            }
+            o.append(line);
+        }
+        return o.toString();
+    }
+
+    /**
+     * 한 시간대의 모든 아티팩트(쿠키 · 캐시 빼고). 많은 종류(방문 기록 등)가 드문 사건(USB · 실행)을 밀어내지 않도록
+     * 종류마다 몫을 나눠 고르게 추린 뒤 시각순으로 보여 준다.
+     */
+    private String timeline(Map<String, Object> args) {
+        String fromArg = str(args, "time_from");
+        String toArg = str(args, "time_to");
+        Long from = parseTime(fromArg, false);
+        Long to = parseTime(toArg, true);
+        if (from == null || to == null) {
+            return "Error: time_from 과 time_to 를 2024-03-01 또는 2024-03-01 13:00 형식으로 주세요.";
+        }
+        int limit = limitArg(args, 40);
+        Map<String, List<Object>> groups = new LinkedHashMap<>(); // 종류 → 행(시각순)
+        for (WebRecord r : records) {
+            if (r.kind != WebRecord.Kind.COOKIE && r.kind != WebRecord.Kind.CACHE
+                    && r.time >= from && r.time <= to) {
+                groups.computeIfAbsent(r.kind.key, k -> new ArrayList<>()).add(r);
+            }
+        }
+        for (CaseRecord r : others.records) {
+            if (r.time > 0 && r.time >= from && r.time <= to) {
+                groups.computeIfAbsent(r.label, k -> new ArrayList<>()).add(r);
+            }
+        }
+        int total = groups.values().stream().mapToInt(List::size).sum();
+        StringBuilder o = new StringBuilder(fromArg).append(" ~ ").append(toArg).append(" 전체 ").append(total).append("건");
+        if (total == 0) {
+            return o.append(" — 이 시간대에는 기록이 없습니다(쿠키 · 캐시 제외).\n").toString();
+        }
+        o.append(" (종류별 ");
+        groups.entrySet().stream().sorted((x, y) -> Integer.compare(y.getValue().size(), x.getValue().size()))
+                .forEach(e -> o.append(e.getKey()).append(' ').append(e.getValue().size()).append(" · "));
+        o.setLength(o.length() - 3);
+        o.append(")\n");
+
+        // 작은 종류부터 몫을 채우고 남는 몫을 큰 종류에 넘긴다
+        List<List<Object>> bySize = new ArrayList<>(groups.values());
+        bySize.sort(Comparator.comparingInt(List::size));
+        List<Object> picked = new ArrayList<>();
+        int left = limit;
+        for (int g = 0; g < bySize.size(); g++) {
+            List<Object> rows = bySize.get(g);
+            int quota = Math.min(rows.size(), left / (bySize.size() - g));
+            for (int i = 0; i < quota; i++) {
+                picked.add(rows.get((int) ((long) i * rows.size() / quota)));
+            }
+            left -= quota;
+        }
+        picked.sort(Comparator.comparingLong(x -> x instanceof WebRecord ? ((WebRecord) x).time : ((CaseRecord) x).time));
+        if (picked.size() < total) {
+            o.append("시각순 ").append(picked.size()).append("건 표시(많은 종류는 고르게 추림 — 자세히는 search_records · "
+                    + "search_artifacts 에 시간을 좁혀 조회)\n");
+        }
+        int n = 0;
+        for (Object x : picked) {
+            n++;
+            String line = x instanceof WebRecord ? formatRecord(n, (WebRecord) x) : others.format(n, (CaseRecord) x);
+            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
+                o.append("… 결과가 길어 ").append(n - 1).append("건에서 잘랐습니다. 시간을 좁혀 다시 조회하세요.\n");
+                break;
+            }
+            o.append(line);
         }
         return o.toString();
     }

@@ -447,15 +447,16 @@ public final class AgentTopComponent extends TopComponent {
         }.execute();
     }
 
-    /** 케이스에서 웹 아티팩트를 읽어 분석한다. 기록이 없으면 null. 백그라운드 스레드용. */
+    /** 케이스에서 웹 아티팩트와 그 밖의 아티팩트를 읽어 분석한다. 둘 다 없으면 null. 백그라운드 스레드용. */
     private static BrowsingAnalysis readCase(Case c, long dsKey, Consumer<String> progress) throws TskCoreException {
-        List<WebRecord> records = new BlackboardLoader(c, dsKey < 0 ? null : dsKey)
-                .load(progress, SllmSettings.maxRowsPerType());
-        if (records.isEmpty()) {
+        Long ds = dsKey < 0 ? null : dsKey;
+        List<WebRecord> records = new BlackboardLoader(c, ds).load(progress, SllmSettings.maxRowsPerType());
+        List<CaseRecord> others = new ArtifactLoader(c, ds).load(progress, SllmSettings.maxRowsPerType());
+        if (records.isEmpty() && others.isEmpty()) {
             return null;
         }
         progress.accept("집계 · 룰 탐지 중…");
-        return new BrowsingAnalysis(records, TimeZoneUtils.getTimeZone().toZoneId());
+        return new BrowsingAnalysis(records, others, TimeZoneUtils.getTimeZone().toZoneId());
     }
 
     /** 모델 목록을 채운다. 코드가 채우는 동안에는 선택 이벤트를 무시한다. */
@@ -481,7 +482,7 @@ public final class AgentTopComponent extends TopComponent {
 
         if (p.data == null) {
             setState(State.PROBLEM);
-            status(RED, "이 데이터 소스에 웹 기록이 없습니다. Recent Activity 인제스트를 돌린 뒤 다시 읽으세요.",
+            status(RED, "이 데이터 소스에 아티팩트가 없습니다. Recent Activity 등 인제스트를 돌린 뒤 다시 읽으세요.",
                     "다시 읽기", () -> {
                         analyses.remove(dsKey);
                         prepare();
@@ -541,7 +542,7 @@ public final class AgentTopComponent extends TopComponent {
         if (!SllmSettings.isLocal() || !SllmSettings.semanticSearch() || a.semantic != null) {
             return;
         }
-        SemanticIndex idx = new SemanticIndex(a.records);
+        SemanticIndex idx = new SemanticIndex(a.records, a.others.records);
         if (idx.size() == 0) {
             return;
         }
@@ -755,6 +756,18 @@ public final class AgentTopComponent extends TopComponent {
             case "semantic_search":
                 return "의미 검색 · " + m.getOrDefault("query", "")
                         + (m.get("artifact") != null && !"any".equals(m.get("artifact")) ? " · 종류 " + m.get("artifact") : "");
+            case "search_artifacts": {
+                StringBuilder b = new StringBuilder("아티팩트 검색");
+                appendArg(b, m, "type", "종류");
+                appendArg(b, m, "keyword", "키워드");
+                if (m.get("time_from") != null || m.get("time_to") != null) {
+                    b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
+                            .append(m.getOrDefault("time_to", "끝"));
+                }
+                return b.toString();
+            }
+            case "timeline":
+                return "타임라인 · " + m.getOrDefault("time_from", "") + " ~ " + m.getOrDefault("time_to", "");
             default:
                 return name + " " + m;
         }

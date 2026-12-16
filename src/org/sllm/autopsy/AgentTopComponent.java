@@ -71,6 +71,7 @@ public final class AgentTopComponent extends TopComponent {
     private final Transcript transcript = new Transcript();
     private final JComboBox<DataSourceItem> dataSources = new JComboBox<>();
     private final JComboBox<String> models = new JComboBox<>();
+    private final JButton downloadModelButton = new JButton("모델 다운로드…");
     private final JButton settingsButton = new JButton("⚙ 연결 설정");
     private final JLabel statusDot = new JLabel("●");
     private final JLabel statusText = new JLabel(" ");
@@ -216,6 +217,7 @@ public final class AgentTopComponent extends TopComponent {
         bar.add(new JLabel("  모델"));
         models.setPrototypeDisplayValue("Qwen_Qwen3.5-9B-Q4_K_M.gguf····");
         bar.add(models);
+        bar.add(downloadModelButton);
         bar.add(settingsButton);
 
         JPanel status = new JPanel(new BorderLayout(6, 0));
@@ -301,6 +303,12 @@ public final class AgentTopComponent extends TopComponent {
                 prepare();
             }
         });
+        downloadModelButton.addActionListener(e -> {
+            String dir = SllmSettings.modelDir();
+            if (!dir.isEmpty() && ModelDownloadDialog.show(downloadModelButton, new File(dir))) {
+                prepare();
+            }
+        });
         dataSources.addActionListener(e -> {
             if (!quiet) {
                 prepare();
@@ -325,6 +333,8 @@ public final class AgentTopComponent extends TopComponent {
         boolean idle = s != State.BUSY && s != State.GENERATING;
         dataSources.setEnabled(idle);
         models.setEnabled(idle && models.getItemCount() > 0);
+        downloadModelButton.setVisible(SllmSettings.isLocal() && !SllmSettings.modelDir().isEmpty());
+        downloadModelButton.setEnabled(idle);
         settingsButton.setEnabled(idle);
         newChatButton.setEnabled(ready);
         input.setEnabled(ready);

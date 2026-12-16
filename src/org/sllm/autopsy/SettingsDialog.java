@@ -77,8 +77,18 @@ final class SettingsDialog {
                 localCheck.setText("<html><font color='#1b7f3b'>✓ 모델 " + n + "개</font>" + engine + "</html>");
             }
         };
+        JButton download = new JButton("모델 다운로드…");
+        download.addActionListener(e -> {
+            String md = modelDir.getText().trim();
+            File folder = md.isEmpty() ? EngineInstaller.autoModelDir() : new File(md);
+            if (ModelDownloadDialog.show(download, folder)) {
+                modelDir.setText(folder.getAbsolutePath());
+                check.run();
+            }
+        });
         JPanel localPanel = form(
                 row("모델 폴더", modelDir, folderButton(modelDir, check)),
+                download,
                 localCheck);
         onEdit(modelDir, check);
         onEdit(engineDir, check);

@@ -81,6 +81,8 @@ public final class SelfTest {
         withEngine.delete();
         noEngine.delete();
 
+        modelLinks();
+
         // JSON
         Object back = MiniJson.parse(MiniJson.stringify(MiniJson.obj("a", "한글 \"따옴표\"\n", "n", 3, "b", true)));
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));
@@ -94,6 +96,32 @@ public final class SelfTest {
         System.out.println();
         System.out.println(failed == 0 ? "모두 통과 (" + passed + ")" : "실패 " + failed + " / " + (passed + failed));
         System.exit(failed == 0 ? 0 : 1);
+    }
+
+    private static void modelLinks() {
+        String hf = "https://huggingface.co/owner/models";
+        EngineInstaller.ModelLink link = EngineInstaller.chatModelLink(hf + "/blob/main/gguf/Chat%20Q4.gguf#download");
+        check("모델 다운로드: 파일 페이지를 다운로드 주소로 바꿈",
+                link.fileName().equals("Chat Q4.gguf")
+                && link.url().toString().equals(hf + "/resolve/main/gguf/Chat%20Q4.gguf?download=true"));
+        check("모델 다운로드: 직접 다운로드 링크도 받음",
+                EngineInstaller.chatModelLink(hf + "/resolve/main/gguf/Chat%20Q4.gguf?download=true").equals(link));
+        check("모델 다운로드: 저장소 링크와 다른 호스트는 거절",
+                rejectsModelLink(hf) && rejectsModelLink("https://example.org/owner/models/resolve/main/chat.gguf"));
+        check("모델 다운로드: 파일 이름에 인코딩된 경로 구분자를 거절",
+                rejectsModelLink(hf + "/resolve/main/..%2Fchat.gguf") && rejectsModelLink(hf + "/resolve/main/..%5Cchat.gguf"));
+        check("모델 다운로드: RAG·분할 파일은 제외",
+                rejectsModelLink(hf + "/resolve/main/example-embedding.gguf")
+                && rejectsModelLink(hf + "/resolve/main/chat-00001-of-00002.gguf"));
+    }
+
+    private static boolean rejectsModelLink(String link) {
+        try {
+            EngineInstaller.chatModelLink(link);
+            return false;
+        } catch (IllegalArgumentException ex) {
+            return true;
+        }
     }
 
     /** 떠 있는 서버에 한 질문을 보내 근거가 답에 들어가는지 본다. */

@@ -5,7 +5,6 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.prefs.Preferences;
 import org.openide.util.NbPreferences;
 
@@ -203,8 +202,7 @@ final class SllmSettings {
         }
         Arrays.sort(files);
         for (File f : files) {
-            String n = f.getName().toLowerCase(Locale.ROOT);
-            if (f.isFile() && n.endsWith(".gguf") && !n.contains("mmproj") && !n.contains("embedding")) {
+            if (f.isFile() && EngineInstaller.isChatModelFileName(f.getName())) {
                 out.add(f.getName());
             }
         }

@@ -76,12 +76,9 @@ final class Evidence {
             if (seen.contains(r.artifactId)) {
                 continue;
             }
-            for (String k : nameVariants(e.getKey())) {
-                if (mentions(a, k)) {
-                    seen.add(r.artifactId);
-                    rankedOut.add(item(r, r.time > 0 ? fmt.apply(r.time) : "(시각 없음)"));
-                    break;
-                }
+            if (anchorNamed(a, e.getKey())) {
+                seen.add(r.artifactId);
+                rankedOut.add(item(r, r.time > 0 ? fmt.apply(r.time) : "(시각 없음)"));
             }
         }
         for (Object o : shown) {
@@ -137,6 +134,22 @@ final class Evidence {
         out.sort((x, y) -> Long.compare(x.time, y.time));
         out.addAll(0, rankedOut);
         return out.size() > MAX_ITEMS ? new ArrayList<>(out.subList(0, MAX_ITEMS)) : out;
+    }
+
+    /**
+     * 순위 항목 key 가 답(a, 소문자)에 나오는지. 도메인 · URL 은 낱말 경계를 보고(news.naver.com ≠ naver.com),
+     * 검색어처럼 그 밖의 값은 3글자 이상이면 그대로 찾는다(검색어 근거와 같은 기준).
+     */
+    static boolean anchorNamed(String a, String key) {
+        if (key.indexOf('.') >= 0 || key.contains("/")) {
+            for (String k : nameVariants(key)) {
+                if (mentions(a, k)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return key.length() >= 3 && !STOP.contains(key) && a.contains(key);
     }
 
     /**

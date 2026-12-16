@@ -90,6 +90,7 @@ public final class SelfTest {
         semantic(a);
         others();
         ranking();
+        kinds();
 
         if (args.length > 0 && !args[0].isEmpty()) {
             live(a, args[0]);
@@ -229,7 +230,9 @@ public final class SelfTest {
         check("요약 질문 → 의미 검색 안 함", a.prefetch("전체 활동을 요약해줘").isEmpty());
         check("'PC 정리 프로그램' 은 주제 질문", a.prefetch("PC 정리 프로그램 받은 적 있어?").stream()
                 .anyMatch(c -> c[0].equals("semantic_search")));
-        check("'정리해줘' 는 의미 검색 안 함", a.prefetch("검색어를 정리해줘").isEmpty());
+        check("'검색어를 정리해줘' 는 의미 검색 대신 검색어 모아 보기",
+                hasCall(a.prefetch("검색어를 정리해줘"), "search_terms", "")
+                && !hasCall(a.prefetch("검색어를 정리해줘"), "semantic_search", ""));
         a.semantic = null;
     }
 
@@ -407,6 +410,27 @@ public final class SelfTest {
         check("다 옮긴 묶음(URL)은 빼고 빠진 묶음(도메인)만 덧붙임", part != null
                 && part.contains("[도메인 단위") && !part.contains("[사이트·페이지"));
         a.startTurn();
+    }
+
+    /** "검색어를 정리해줘" 처럼 종류 전체를 묻는 질문: 선조회로 개별 행을 보여 근거 아티팩트가 붙게 한다. */
+    private static void kinds() {
+        BrowsingAnalysis a = new BrowsingAnalysis(sample(), KST);
+        check("다운로드 목록 → 다운로드 행 선조회", hasCall(a.prefetch("다운로드 받은 파일 목록 보여줘"), "search_records", "\"download\""));
+        check("북마크 정리 → 북마크 행 선조회", hasCall(a.prefetch("북마크 정리해줘"), "search_records", "\"bookmark\""));
+        check("예/아니오 질문은 종류 전체를 안 가져옴", !hasCall(a.prefetch("다운로드한 적 있어?"), "search_records", "download"));
+        check("가장 많이 검색한 검색어 → 검색어 모아 보기", hasCall(a.prefetch("가장 많이 검색한 검색어는?"), "search_terms", ""));
+        List<String[]> day = a.prefetch("3월 11일 검색어 정리해줘");
+        check("날짜가 있으면 그날 검색어만(날짜 조회 대신)",
+                hasCall(day, "search_terms", "2024-03-11 00:00") && !hasCall(day, "search_records", ""));
+
+        String terms = a.runTool("search_terms", "{}");
+        check("search_terms: 고유 검색어 · 횟수 · 시각", terms.contains("고유 검색어 2개")
+                && terms.contains("\"mega 업로드 방법\"  1회 | 2024-03-11 22:10 | google.com"));
+        check("search_terms: 키워드로 좁히기", a.runTool("search_terms", "{\"keyword\":\"ccleaner\"}").contains("고유 검색어 1개"));
+        List<Evidence.Item> ev = a.evidence("주요 검색어는 'ccleaner 사용법' 과 'mega 업로드 방법' 입니다.");
+        check("근거: 답에 나온 검색어마다 한 행, 검색어 순위 차례로", ev.size() == 2
+                && ev.get(0).label.equals("Web Search") && ev.get(0).text.contains("ccleaner 사용법"));
+        a.resetEvidence();
     }
 
     private static List<CaseRecord> otherSample() {

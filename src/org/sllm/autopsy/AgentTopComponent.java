@@ -823,6 +823,15 @@ public final class AgentTopComponent extends TopComponent {
                 }
                 return b.append(" · 상위 ").append(m.getOrDefault("limit", 10)).toString();
             }
+            case "search_terms": {
+                StringBuilder b = new StringBuilder("검색어 모아 보기");
+                appendArg(b, m, "keyword", "키워드");
+                if (m.get("time_from") != null || m.get("time_to") != null) {
+                    b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
+                            .append(m.getOrDefault("time_to", "끝"));
+                }
+                return b.toString();
+            }
             case "get_findings":
                 return "안티포렌식 룰 탐지 결과 확인";
             case "semantic_search":

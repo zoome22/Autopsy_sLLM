@@ -812,6 +812,17 @@ public final class AgentTopComponent extends TopComponent {
             }
             case "host_activity":
                 return "사이트 기록 모으기 · " + m.getOrDefault("host", "");
+            case "top_visited": {
+                Object u = m.get("unit");
+                StringBuilder b = new StringBuilder("방문 순위 · ").append(
+                        "domain".equals(u) ? "도메인 단위" : "page".equals(u) ? "사이트·페이지(URL) 단위" : "도메인 + 사이트·페이지(URL)");
+                appendArg(b, m, "host", "사이트");
+                if (m.get("time_from") != null || m.get("time_to") != null) {
+                    b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
+                            .append(m.getOrDefault("time_to", "끝"));
+                }
+                return b.append(" · 상위 ").append(m.getOrDefault("limit", 10)).toString();
+            }
             case "get_findings":
                 return "안티포렌식 룰 탐지 결과 확인";
             case "semantic_search":

@@ -257,6 +257,11 @@ public final class SelfTest {
         check("모르는 종류면 있는 종류를 알려 줌",
                 a.runTool("search_artifacts", "{\"type\":\"zzz\"}").contains("prog_run"));
 
+        String lnk = "X:\\" + new String(new char[]{0xFFC0, 0xFFE5, 0xFFC8, 0xFFEF, ' ', 0xFFC6, 0xFFC4, 0xFFC3, 0xFFE2,
+            0xFFBC, 0xFFD2}) + ".PNG";
+        check("깨진 ANSI 파일 이름 복원", "X:\\장흥 파출소.PNG".equals(CaseRecord.repairAnsi(lnk)));
+        check("정상 이름은 그대로", "사진 편집.png".equals(CaseRecord.repairAnsi("사진 편집.png"))
+                && "C:\\a.exe".equals(CaseRecord.repairAnsi("C:\\a.exe")));
         check("종류 이름을 Autopsy 이름으로", "Run Programs".equals(a.artifactLabel("prog_run"))
                 && "Web History".equals(a.artifactLabel("history")) && "전체".equals(a.artifactLabel("any"))
                 && "zzz".equals(a.artifactLabel("zzz")));

@@ -54,11 +54,33 @@ final class Evidence {
      * 답변에 날짜가 나오면 그 날짜의 행만 고른다(날마다 같은 시각에 같은 사이트를 연 경우를 가린다).
      */
     static List<Item> match(String answer, Collection<Object> shown, LongFunction<String> fmt) {
+        return match(answer, shown, java.util.Collections.emptyMap(), fmt);
+    }
+
+    /**
+     * anchors: 방문 순위에 나온 항목(도메인 또는 URL, 소문자) → 그 항목의 대표 행. 답변에 그 이름이 나오면
+     * 시각이 없어도 대표 행을 근거로 넣는다(순위 답은 항목 이름 자체가 답이다).
+     */
+    static List<Item> match(String answer, Collection<Object> shown, java.util.Map<String, WebRecord> anchors,
+            LongFunction<String> fmt) {
         String a = answer.toLowerCase(Locale.ROOT);
         Set<String> dates = datesIn(a);
         List<Item> out = new ArrayList<>();
         Set<Long> seen = new LinkedHashSet<>();
         Set<String> covered = new java.util.HashSet<>(); // 시각까지 맞은 행이 이미 있는 값
+        // 방문 순위 항목("naver.com 120회" · "https://cafe.naver.com/abc 15회")이 먼저, 순위 차례로.
+        // 시각순 정렬 · 개수 제한에 밀려 1위 항목의 근거가 빠지지 않게 따로 모은다.
+        List<Item> rankedOut = new ArrayList<>();
+        for (java.util.Map.Entry<String, WebRecord> e : anchors.entrySet()) {
+            WebRecord r = e.getValue();
+            if (seen.contains(r.artifactId)) {
+                continue;
+            }
+            if (anchorNamed(a, e.getKey())) {
+                seen.add(r.artifactId);
+                rankedOut.add(item(r, r.time > 0 ? fmt.apply(r.time) : "(시각 없음)"));
+            }
+        }
         for (Object o : shown) {
             long time = o instanceof WebRecord ? ((WebRecord) o).time : ((CaseRecord) o).time;
             long id = o instanceof WebRecord ? ((WebRecord) o).artifactId : ((CaseRecord) o).artifactId;
@@ -110,7 +132,81 @@ final class Evidence {
             }
         }
         out.sort((x, y) -> Long.compare(x.time, y.time));
+        out.addAll(0, rankedOut);
         return out.size() > MAX_ITEMS ? new ArrayList<>(out.subList(0, MAX_ITEMS)) : out;
+    }
+
+    /**
+     * 순위 항목 key 가 답(a, 소문자)에 나오는지. 도메인 · URL 은 낱말 경계를 보고(news.naver.com ≠ naver.com),
+     * 검색어처럼 그 밖의 값은 3글자 이상이면 그대로 찾는다(검색어 근거와 같은 기준).
+     */
+    static boolean anchorNamed(String a, String key) {
+        if (key.indexOf('.') >= 0 || key.contains("/")) {
+            for (String k : nameVariants(key)) {
+                if (mentions(a, k)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return key.length() >= 3 && !STOP.contains(key) && a.contains(key);
+    }
+
+    /**
+     * 순위 항목 이름이 답에 적힐 수 있는 모양들. 도메인은 그대로, URL 은 스킴 · 끝의 / · www. 를 뗀 것도
+     * (모델이 "https://www.naver.com/" 을 "naver.com" 으로 옮기는 일이 잦다).
+     */
+    static Set<String> nameVariants(String key) {
+        Set<String> v = new LinkedHashSet<>();
+        v.add(key);
+        int p = key.indexOf("://");
+        if (p > 0) {
+            String bare = key.substring(p + 3);
+            v.add(bare);
+            if (bare.startsWith("www.")) {
+                v.add(bare.substring(4));
+            }
+        }
+        for (String s : new ArrayList<>(v)) {
+            if (s.endsWith("/") && s.length() > 1) {
+                v.add(s.substring(0, s.length() - 1));
+            }
+        }
+        v.removeIf(s -> s.length() < 4 || s.indexOf('.') < 0 && !s.contains("/"));
+        return v;
+    }
+
+    /**
+     * a 에 name 이 낱말로 나오는지. 앞이 영숫자 · . · - 면(news.naver.com 속의 naver.com) 아니고,
+     * 뒤가 영숫자이거나 주소가 이어지면(naver.com.kr · …/abc 속의 …/ab) 아니다. 한글 조사는 이어져도 된다.
+     */
+    static boolean mentions(String a, String name) {
+        for (int i = a.indexOf(name); i >= 0; i = a.indexOf(name, i + 1)) {
+            char before = i > 0 ? a.charAt(i - 1) : ' ';
+            boolean www = i >= 4 && a.startsWith("www.", i - 4) && (i == 4 || !urlChar(a.charAt(i - 5)));
+            if (urlChar(before) || (before == '.' && !www) || before == '@') {
+                continue;
+            }
+            int e = i + name.length();
+            char after = e < a.length() ? a.charAt(e) : ' ';
+            char next = e + 1 < a.length() ? a.charAt(e + 1) : ' ';
+            if (urlChar(after)) {
+                continue;
+            }
+            if ((after == '.' || after == '/' || after == '?' || after == '=' || after == ':') && urlChar(next)) {
+                // naver.com/news 는 도메인 naver.com 을 가리키지만 URL …/ab 뒤에 c 가 이어지면 다른 페이지
+                if (!(after == '/' && name.indexOf('/') < 0)) {
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean urlChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '-' || c == '_' || c == '%' || c == '~' || c == '&' || c == '+';
     }
 
     /** 답변에 나온 날짜들("MM-dd"). */
@@ -232,7 +328,7 @@ final class Evidence {
         String what = r.text.isEmpty() ? r.url : r.kind == WebRecord.Kind.DOWNLOAD
                 ? r.text.substring(Math.max(r.text.lastIndexOf('\\'), r.text.lastIndexOf('/')) + 1) : r.text;
         String text = BrowsingAnalysis.clip(what, 80) + (r.host.isEmpty() ? "" : " · " + r.host);
-        return new Item(r.artifactId, r.time, label(r.kind), stamp + "  " + text);
+        return new Item(r.artifactId, r.time, r.kind.label, stamp + "  " + text);
     }
 
     private static Item item(CaseRecord r, String stamp) {
@@ -243,22 +339,5 @@ final class Evidence {
             }
         }
         return new Item(r.artifactId, r.time, r.label, stamp + "  " + BrowsingAnalysis.clip(String.join(" · ", v), 100));
-    }
-
-    private static String label(WebRecord.Kind k) {
-        switch (k) {
-            case HISTORY:
-                return "Web History";
-            case SEARCH:
-                return "Web Search";
-            case DOWNLOAD:
-                return "Web Downloads";
-            case BOOKMARK:
-                return "Web Bookmarks";
-            case COOKIE:
-                return "Web Cookies";
-            default:
-                return "Web Cache";
-        }
     }
 }

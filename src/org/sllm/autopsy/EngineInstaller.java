@@ -2,21 +2,23 @@ package org.sllm.autopsy;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -24,7 +26,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * 처음 한 번 받는 것들: 모델을 돌릴 엔진(llama.cpp 의 llama-server)과 RAG용 임베딩 모델.
+ * 엔진(llama.cpp 의 llama-server), RAG용 임베딩 모델, 링크로 지정한 대화 모델을 받는다.
  * 엔진은 Autopsy 사용자 폴더에 푼다.
  * NVIDIA GPU(CUDA 13 이상 드라이버)면 CUDA 판, 아니면 CPU 판. 받은 파일은 SHA-256 으로 확인한다.
  * 엔진 zip 은 이 저장소의 릴리스에 올려 둔 것이다(llama.cpp b10635 에서 llama-server 에 필요한 파일만).
@@ -35,6 +37,7 @@ final class EngineInstaller {
     static final String SERVER_EXE = "llama-server.exe";
     private static final String BASE_URL = "https://github.com/zoome22/Autopsy_sLLM/releases/download/v1.0.0/";
     private static final int MIN_CUDA_MAJOR = 13;
+    private static final Pattern SPLIT_GGUF = Pattern.compile(".*-\\d{5}-of-\\d{5}\\.gguf", Pattern.CASE_INSENSITIVE);
 
     enum Variant {
         CUDA("llama-server-b10635-win-x64-cuda.zip",
@@ -61,6 +64,68 @@ final class EngineInstaller {
     private static final long EMBED_SIZE = 639_150_592L;
 
     private EngineInstaller() {
+    }
+
+    record ModelLink(URI url, String fileName) {
+    }
+
+    static boolean isChatModelFileName(String fileName) {
+        String name = fileName.toLowerCase(Locale.ROOT);
+        return name.endsWith(".gguf") && !name.contains("mmproj") && !name.contains("embedding");
+    }
+
+    /** Hugging Face의 파일 페이지와 직접 다운로드 링크 모두 받는다. */
+    static ModelLink chatModelLink(String text) {
+        URI url;
+        String hint = "Hugging Face의 공개 .gguf 파일 페이지나 다운로드 링크를 입력하세요.";
+        try {
+            url = URI.create(text.trim());
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException(hint);
+        }
+        if (!"https".equalsIgnoreCase(url.getScheme()) || !"huggingface.co".equalsIgnoreCase(url.getHost())
+                || url.getUserInfo() != null || (url.getPort() != -1 && url.getPort() != 443)) {
+            throw new IllegalArgumentException(hint);
+        }
+        String[] parts = url.getRawPath().split("/", -1);
+        if (parts.length < 6 || parts[1].isEmpty() || parts[2].isEmpty() || parts[4].isEmpty()
+                || !("blob".equals(parts[3]) || "resolve".equals(parts[3]))) {
+            throw new IllegalArgumentException(hint);
+        }
+        String name = URI.create("/" + parts[parts.length - 1]).getPath().substring(1);
+        if (!isChatModelFileName(name) || name.equalsIgnoreCase(".gguf")
+                || name.chars().anyMatch(ch -> Character.isISOControl(ch) || "<>:\"/\\|?*".indexOf(ch) >= 0)) {
+            throw new IllegalArgumentException("대화용 .gguf 모델 파일을 지정하세요.");
+        }
+        if (SPLIT_GGUF.matcher(name).matches()) {
+            throw new IllegalArgumentException("단일 .gguf 파일로 배포된 모델을 지정하세요.");
+        }
+        parts[3] = "resolve";
+        return new ModelLink(URI.create("https://huggingface.co" + String.join("/", parts) + "?download=true"), name);
+    }
+
+    static void downloadChatModel(ModelLink link, File dir, Consumer<String> progress, BooleanSupplier cancelled)
+            throws IOException {
+        Path folder = dir.toPath();
+        Path model = folder.resolve(link.fileName());
+        if (Files.exists(model)) {
+            throw new IOException("같은 이름의 파일이 이미 있습니다: " + link.fileName());
+        }
+        checkCancelled(cancelled);
+        Files.createDirectories(folder);
+        Path part = Files.createTempFile(folder, "sllm-model-", ".part");
+        try {
+            download(link.url(), part, null, -1, "모델 받는 중", progress, cancelled);
+            try (InputStream in = Files.newInputStream(part)) {
+                if (!"GGUF".equals(new String(in.readNBytes(4), StandardCharsets.US_ASCII)) || Files.size(part) < 24) {
+                    throw new IOException("받은 파일이 올바른 GGUF 파일이 아닙니다.");
+                }
+            }
+            checkCancelled(cancelled);
+            Files.move(part, model);
+        } finally {
+            Files.deleteIfExists(part);
+        }
     }
 
     /**
@@ -193,34 +258,58 @@ final class EngineInstaller {
 
     private static void download(String url, File to, String sha256, long size, String label,
             Consumer<String> progress) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) URI.create(url).toURL().openConnection();
+        download(URI.create(url), to.toPath(), sha256, size, label, progress, () -> false);
+    }
+
+    private static void download(URI url, Path to, String checksum, long size, String label,
+            Consumer<String> progress, BooleanSupplier cancelled) throws IOException {
+        checkCancelled(cancelled);
+        HttpURLConnection c = (HttpURLConnection) url.toURL().openConnection();
         c.setConnectTimeout(15_000);
         c.setReadTimeout(60_000);
         c.setInstanceFollowRedirects(true); // github.com → 저장소 서버
-        if (c.getResponseCode() != 200) {
-            throw new IOException("HTTP " + c.getResponseCode());
-        }
-        MessageDigest sha = sha256();
-        long done = 0;
-        long lastShown = -1;
-        try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(to)) {
-            byte[] buf = new byte[1 << 16];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                sha.update(buf, 0, n);
-                done += n;
-                long mb = done >> 20;
-                if (mb != lastShown) {
-                    lastShown = mb;
-                    progress.accept(String.format(Locale.ROOT, "%s %d / %d MB", label, mb, size >> 20));
+        try {
+            int status = c.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + status);
+            }
+            long total = size >= 0 ? size : c.getContentLengthLong();
+            String totalLabel = total >= 0 ? String.format(Locale.ROOT, " / %.1f MB", total / 1048576.0) : " MB";
+            MessageDigest sha = checksum == null ? null : sha256();
+            long done = 0;
+            long lastShown = 0;
+            progress.accept(label + " 0" + totalLabel);
+            try (InputStream in = c.getInputStream(); OutputStream out = Files.newOutputStream(to)) {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    checkCancelled(cancelled);
+                    out.write(buf, 0, n);
+                    if (sha != null) {
+                        sha.update(buf, 0, n);
+                    }
+                    done += n;
+                    long mb = done >> 20;
+                    if (mb != lastShown) {
+                        lastShown = mb;
+                        progress.accept(label + " " + mb + totalLabel);
+                    }
                 }
+            }
+            if (total >= 0 && done != total) {
+                throw new IOException("받은 파일의 크기가 예상과 다릅니다.");
+            }
+            if (sha != null && !hex(sha.digest()).equalsIgnoreCase(checksum)) {
+                throw new IOException("받은 파일이 손상되었습니다(체크섬 불일치)");
             }
         } finally {
             c.disconnect();
         }
-        if (!hex(sha.digest()).equalsIgnoreCase(sha256)) {
-            throw new IOException("받은 파일이 손상되었습니다(체크섬 불일치)");
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) throws InterruptedIOException {
+        if (cancelled.getAsBoolean()) {
+            throw new InterruptedIOException("다운로드를 취소했습니다.");
         }
     }
 

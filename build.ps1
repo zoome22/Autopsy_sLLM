@@ -1,20 +1,44 @@
-﻿# 빌드 · 설치 · 시험을 이 스크립트 하나로 한다. 필요: JDK 17+, 설치된 Autopsy 4.22.
+﻿# 빌드 · 설치 · 시험을 이 스크립트 하나로 한다. 필요: 설치된 Autopsy 4.22 이상(JDK 는 Autopsy 에 든 것을 쓴다).
 #   .\build.ps1                     # build\org-sllm-autopsy.nbm 만들기
-#   .\build.ps1 -Install            # 만들고 Autopsy 사용자 폴더(%APPDATA%\autopsy)에 설치(Autopsy 를 닫고)
+#   .\build.ps1 -Install            # 만들고 Autopsy 사용자 폴더(autopsy.conf 의 default_userdir)에 설치(Autopsy 를 닫고)
 #   .\build.ps1 -Uninstall          # 제거
 #   .\build.ps1 -Test               # Autopsy 없이 도는 자체 시험.  -Url http://127.0.0.1:8080 이면 LLM 질문까지
-#   -AutopsyDir "D:\Autopsy-4.22.0"  Autopsy 가 기본 위치가 아닐 때
+#   -AutopsyDir "D:\Autopsy-4.23.1"  Autopsy 를 못 찾을 때(기본: AUTOPSY_HOME, 없으면 C:\Program Files\Autopsy-* 중 최신)
+#   -UserDir "...\autopsy\dev"      사용자 폴더를 직접 정할 때
 param(
     [switch]$Install,
     [switch]$Uninstall,
     [switch]$Test,
     [string]$Url = '',
-    [string]$AutopsyDir = $(if ($env:AUTOPSY_HOME) { $env:AUTOPSY_HOME } else { 'C:\Program Files\Autopsy-4.22.0' }),
-    [string]$UserDir = (Join-Path $env:APPDATA 'autopsy'),
+    [string]$AutopsyDir = '',
+    [string]$UserDir = '',
     [switch]$Force,   # Autopsy 가 켜져 있어도 설치 · 제거(다른 사용자 폴더일 때)
     [string]$Version = '1.0'
 )
 $ErrorActionPreference = 'Stop'
+
+# Autopsy 위치: AUTOPSY_HOME, 없으면 Program Files 의 Autopsy-<버전> 중 가장 높은 버전
+if (-not $AutopsyDir) {
+    if ($env:AUTOPSY_HOME) {
+        $AutopsyDir = $env:AUTOPSY_HOME
+    } else {
+        $AutopsyDir = Get-ChildItem $env:ProgramFiles -Directory -Filter 'Autopsy-*' -ErrorAction SilentlyContinue |
+            Sort-Object { try { [version]($_.Name -replace '^Autopsy-', '') } catch { [version]'0.0' } } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+        if (-not $AutopsyDir) { $AutopsyDir = 'C:\Program Files\Autopsy-4.23.1' }
+    }
+}
+# 사용자 폴더: Autopsy 가 실제로 쓰는 곳(etc\autopsy.conf 의 default_userdir, 예: %APPDATA%\autopsy\dev)
+if (-not $UserDir) {
+    $UserDir = Join-Path $env:APPDATA 'autopsy'
+    $conf = Join-Path $AutopsyDir 'etc\autopsy.conf'
+    if (Test-Path $conf) {
+        $line = Select-String -Path $conf -Pattern '^\s*default_userdir\s*=\s*"?([^"]+)"?' | Select-Object -First 1
+        if ($line) {
+            $UserDir = $line.Matches[0].Groups[1].Value.Replace('${DEFAULT_USERDIR_ROOT}', (Join-Path $env:APPDATA 'autopsy')).Replace('/', '\')
+        }
+    }
+}
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -31,6 +55,8 @@ $installed = @('modules\org-sllm-autopsy.jar', 'config\Modules\org-sllm-autopsy.
 function Find-Jdk([string]$tool) {
     $t = (Get-Command $tool -ErrorAction SilentlyContinue).Source
     if (-not $t -and $env:JAVA_HOME -and (Test-Path "$env:JAVA_HOME\bin\$tool.exe")) { $t = "$env:JAVA_HOME\bin\$tool.exe" }
+    # Autopsy 에 든 JDK(4.23 의 jre 폴더에는 javac 도 있다)
+    if (-not $t -and (Test-Path "$AutopsyDir\jre\bin\$tool.exe")) { $t = "$AutopsyDir\jre\bin\$tool.exe" }
     if (-not $t) { throw "$tool 를 찾을 수 없습니다. JDK 17 이상을 설치하세요(PATH 또는 JAVA_HOME)." }
     $t
 }

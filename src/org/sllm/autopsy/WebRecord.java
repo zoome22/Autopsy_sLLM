@@ -6,18 +6,28 @@ import java.util.Locale;
 final class WebRecord {
 
     enum Kind {
-        HISTORY("history"), SEARCH("search"), DOWNLOAD("download"),
-        COOKIE("cookie"), BOOKMARK("bookmark"), CACHE("cache");
+        HISTORY("history", "Web History"), SEARCH("search", "Web Search"), DOWNLOAD("download", "Web Downloads"),
+        COOKIE("cookie", "Web Cookies"), BOOKMARK("bookmark", "Web Bookmarks"), CACHE("cache", "Web Cache");
 
         final String key;
+        /** Autopsy 트리에 보이는 이름. */
+        final String label;
 
-        Kind(String key) {
+        Kind(String key, String label) {
             this.key = key;
+            this.label = label;
         }
 
+        /** "history" · "Web History" · "web_history" · "TSK_WEB_HISTORY" 를 다 받는다. */
         static Kind fromKey(String k) {
+            String a = k == null ? "" : k.trim().toLowerCase(Locale.ROOT).replace(' ', '_');
+            if (a.startsWith("tsk_")) {
+                a = a.substring(4);
+            }
             for (Kind x : values()) {
-                if (x.key.equals(k)) {
+                String label = x.label.toLowerCase(Locale.ROOT).replace(' ', '_');
+                if (x.key.equals(a) || label.equals(a) || ("web_" + x.key).equals(a)
+                        || (x == SEARCH && a.equals("web_search_query"))) {
                     return x;
                 }
             }
@@ -101,6 +111,46 @@ final class WebRecord {
             }
         }
         return url.substring(0, p).toLowerCase(Locale.ROOT);
+    }
+
+    /** 국가 도메인 아래 2단계 이름(co.kr · ac.jp · com.au 등). */
+    private static final java.util.Set<String> SECOND_LEVEL = java.util.Set.of(
+            "co", "or", "go", "ac", "ne", "re", "pe", "ms", "hs", "es", "kg", "sc", "mil",
+            "com", "net", "org", "gov", "edu", "ltd", "plc", "nhs", "gen", "biz", "info", "nom",
+            "seoul", "busan", "daegu", "incheon", "gwangju", "daejeon", "ulsan", "gyeonggi");
+    /** 아래 이름마다 운영자가 다른 호스팅 주소(github.io 의 사용자 · blogspot.com 의 블로그). */
+    private static final java.util.Set<String> SHARED_HOSTING = java.util.Set.of(
+            "github.io", "blogspot.com", "pages.dev", "vercel.app", "netlify.app", "herokuapp.com",
+            "web.app", "firebaseapp.com", "azurewebsites.net", "tistory.com");
+
+    /**
+     * 등록 도메인(news.naver.com → naver.com, mail.daum.co.kr → daum.co.kr). "도메인" 단위 집계에 쓴다.
+     * IP 주소 · 한 단어 호스트는 그대로.
+     */
+    static String domainOf(String host) {
+        String h = normalizeHost(host);
+        if (h.isEmpty() || h.matches("[0-9.]+") || h.contains(":") || h.indexOf('.') < 0) {
+            return h;
+        }
+        String[] p = h.split("\\.");
+        int n = p.length;
+        int keep = 2;
+        String last2 = p[n - 2] + "." + p[n - 1];
+        if (SHARED_HOSTING.contains(last2)) {
+            keep = 3;
+        } else if (p[n - 1].length() == 2 && SECOND_LEVEL.contains(p[n - 2])) {
+            keep = 3;
+        }
+        if (n <= keep) {
+            return h;
+        }
+        return String.join(".", java.util.Arrays.copyOfRange(p, n - keep, n));
+    }
+
+    /** 사이트 · 페이지(링크) 단위 집계의 키: URL 에서 #조각만 뗀다. */
+    static String pageOf(String url) {
+        int f = url.indexOf('#');
+        return f >= 0 ? url.substring(0, f) : url;
     }
 
     /** host 가 want 이거나 그 하위 도메인이면 true. */

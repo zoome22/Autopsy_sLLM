@@ -133,7 +133,7 @@ final class BlackboardLoader {
             return "";
         }
         String v = a.getDisplayString();
-        return v == null ? "" : v;
+        return v == null ? "" : CaseRecord.repairAnsi(v);
     }
 
     private static long time(Map<Integer, BlackboardAttribute> at, ATTRIBUTE_TYPE t) {

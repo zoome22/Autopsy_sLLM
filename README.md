@@ -11,8 +11,9 @@ Autopsy 케이스의 웹 기록(방문 · 검색어 · 다운로드 · 북마크
 
 1. [Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 `org-sllm-autopsy.nbm` 을 받아
    Autopsy **Tools › Plugins › Downloaded › Add Plugins** 로 설치
-2. 모델(`.gguf`)을 한 폴더에 받기 — 예: [Qwen3.5-4B GGUF](https://huggingface.co/models?search=Qwen3.5-4B%20GGUF) 의 `Q4_K_M` 파일
-3. 케이스를 열고 **Tools › sLLM 브라우저 분석** → 처음 한 번 그 모델 폴더를 고르면 끝
+2. 케이스를 열고 **Tools › sLLM 브라우저 분석** → **연결 설정**에서 모델 폴더를 고릅니다.
+   **모델 다운로드**에 공개 [Hugging Face GGUF 파일 링크](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/main/Qwen3.5-4B-Q4_K_M.gguf)를 붙여넣으면 바로 내려받을 수 있습니다.
+3. 상단의 **모델** 목록에서 사용할 모델을 고릅니다.
 
 엔진(NVIDIA 면 GPU 용 512 MB, 아니면 CPU 용 16 MB)과 RAG 모델(639 MB)은 처음 시작할 때 알아서 받습니다.
 모델 폴더에 `llama-server.exe` 나 RAG 모델(`Qwen3-Embedding-*.gguf`)이 이미 있으면 그것을 쓰고 받지 않습니다.

@@ -1,5 +1,9 @@
 package org.sllm.autopsy;
 
+import java.nio.charset.Charset;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -63,5 +67,41 @@ final class CaseRecord {
     String sourceName() {
         String p = source.replace('\\', '/');
         return p.substring(p.lastIndexOf('/') + 1);
+    }
+
+    private static Charset ansi;
+
+    /**
+     * Autopsy 의 바로 가기(.lnk) 파서 등은 ANSI(CP949) 바이트를 부호 있는 byte → char 로 옮겨
+     * '장'(C0 E5) 을 U+FFC0 U+FFE5 로 저장한다. 그런 글자(U+FF80~U+FFFF)와 ASCII 로만 된 값이면 하위 바이트를
+     * CP949 로 다시 읽는다. 다른 값이나 CP949 로 읽히지 않는 값은 그대로 둔다.
+     */
+    static String repairAnsi(String s) {
+        if (s == null || s.isEmpty()) {
+            return s;
+        }
+        boolean broken = false;
+        byte[] b = new byte[s.length()];
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0xFF80) {
+                broken = true;
+            } else if (c >= 0x80) {
+                return s;
+            }
+            b[i] = (byte) c;
+        }
+        if (!broken) {
+            return s;
+        }
+        try {
+            if (ansi == null) {
+                ansi = Charset.forName(Charset.isSupported("x-windows-949") ? "x-windows-949" : "EUC-KR");
+            }
+            return ansi.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(b)).toString();
+        } catch (CharacterCodingException | RuntimeException ex) {
+            return s;
+        }
     }
 }

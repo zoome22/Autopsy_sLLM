@@ -45,11 +45,81 @@ final class BrowsingDigest {
             "adsnative", "adpnut", "adbinead", "admaster", "admatic", "adnetwork",
             "4dex.io", "abr.ge");
 
-    static final class DomainStat {
-        String host;
+    /**
+     * 방문 순위 한 줄. 도메인 단위면 key 는 등록 도메인(naver.com), 페이지 단위면 URL.
+     * lastRec 은 마지막 방문 행(시각이 있는 행 중), 근거 아티팩트로 쓴다.
+     */
+    static final class Rank {
+        final String key;
         int visits;
         long first;
         long last;
+        WebRecord lastRec;
+        /** 페이지: 가장 최근의 제목. */
+        String title = "";
+        /** 도메인: 하위 호스트별 방문 수. */
+        final Map<String, Integer> hosts = new HashMap<>();
+
+        Rank(String key) {
+            this.key = key;
+        }
+
+        /** 도메인의 하위 호스트(방문 많은 순, 최대 n개)를 "news.naver.com 50 · blog.naver.com 30 · 외 2개" 로. */
+        String hostBreakdown(int n) {
+            if (hosts.size() <= 1 && hosts.containsKey(key)) {
+                return "";
+            }
+            List<Map.Entry<String, Integer>> v = topN(hosts, n);
+            StringBuilder b = new StringBuilder();
+            v.forEach(e -> b.append(b.length() == 0 ? "" : " · ").append(e.getKey()).append(' ').append(e.getValue()));
+            if (hosts.size() > v.size()) {
+                b.append(" · 외 ").append(hosts.size() - v.size()).append("개");
+            }
+            return b.toString();
+        }
+    }
+
+    /**
+     * 방문 기록(history) 행을 도메인(byDomain) 또는 URL 단위로 세어 많은 순으로. 같으면 마지막 방문이 최근인 순.
+     * filter 가 null 이 아니면 그것을 통과한 행만 센다.
+     */
+    static List<Rank> rank(Collection<WebRecord> records, boolean byDomain, java.util.function.Predicate<WebRecord> filter) {
+        Map<String, Rank> m = new HashMap<>();
+        for (WebRecord r : records) {
+            if (r.kind != WebRecord.Kind.HISTORY || r.url.isEmpty() || (filter != null && !filter.test(r))) {
+                continue;
+            }
+            String key = byDomain ? WebRecord.domainOf(r.host) : WebRecord.pageOf(r.url);
+            if (key.isEmpty()) {
+                continue;
+            }
+            Rank s = m.computeIfAbsent(key, Rank::new);
+            s.visits++;
+            if (byDomain) {
+                s.hosts.merge(r.host, 1, Integer::sum);
+            }
+            if (r.time > 0) {
+                if (s.first == 0 || r.time < s.first) {
+                    s.first = r.time;
+                }
+                if (r.time >= s.last) {
+                    s.last = r.time;
+                    s.lastRec = r;
+                    if (!r.text.isEmpty()) {
+                        s.title = r.text;
+                    }
+                }
+            } else if (s.lastRec == null) {
+                s.lastRec = r;
+            }
+            if (s.title.isEmpty() && !r.text.isEmpty()) {
+                s.title = r.text;
+            }
+        }
+        List<Rank> v = new ArrayList<>(m.values());
+        v.sort((a, b) -> a.visits != b.visits ? Integer.compare(b.visits, a.visits)
+                : a.last != b.last ? Long.compare(b.last, a.last) : a.key.compareTo(b.key));
+        return v;
     }
 
     private final DateTimeFormatter fmt;
@@ -69,7 +139,10 @@ final class BrowsingDigest {
     long spanDays;
     int activeDays;
     List<Map.Entry<String, Integer>> schemes = new ArrayList<>();
-    List<DomainStat> topHosts = new ArrayList<>();
+    /** 도메인 단위(naver.com 에 news.naver.com 등을 합산) 상위. */
+    List<Rank> topDomains = new ArrayList<>();
+    /** 사이트 · 페이지(URL) 단위 상위. */
+    List<Rank> topPages = new ArrayList<>();
     final int[] hourly = new int[24];
     final int[] weekday = new int[7]; // 0=일
     List<Map.Entry<String, Integer>> busiestDays = new ArrayList<>();
@@ -137,7 +210,6 @@ final class BrowsingDigest {
         Map<String, Integer> cookieHostCount = new HashMap<>();
         Map<String, Integer> bookmarkHostCount = new HashMap<>();
         Map<String, Integer> cacheHostCount = new HashMap<>();
-        Map<String, DomainStat> hosts = new HashMap<>();
         Map<String, Integer> daily = new TreeMap<>();
         Set<String> urls = new HashSet<>();
         Set<String> browsers = new TreeSet<>();
@@ -174,20 +246,6 @@ final class BrowsingDigest {
                     }
                     if (!r.host.isEmpty()) {
                         historyHosts.add(r.host);
-                        DomainStat s = hosts.computeIfAbsent(r.host, k -> {
-                            DomainStat n = new DomainStat();
-                            n.host = k;
-                            return n;
-                        });
-                        s.visits++;
-                        if (r.time > 0) {
-                            if (s.first == 0 || r.time < s.first) {
-                                s.first = r.time;
-                            }
-                            if (r.time > s.last) {
-                                s.last = r.time;
-                            }
-                        }
                     }
                     if ("file".equals(WebRecord.schemeOf(r.url)) && d.localFiles.size() < 20) {
                         d.localFiles.add(r.url);
@@ -279,7 +337,11 @@ final class BrowsingDigest {
         d.browsers = String.join(", ", browsers);
         d.users = String.join(", ", users);
         d.uniqueUrls = urls.size();
-        d.uniqueHosts = hosts.size();
+        List<Rank> domains = rank(records, true, null);
+        List<Rank> pages = rank(records, false, null);
+        d.uniqueHosts = domains.size();
+        d.topDomains = domains.size() > 25 ? new ArrayList<>(domains.subList(0, 25)) : domains;
+        d.topPages = pages.size() > 10 ? new ArrayList<>(pages.subList(0, 10)) : pages;
         d.activeDays = daily.size();
         d.schemes = topN(schemeCount, 8);
         d.topKeywords = topN(keywordCount, 20);
@@ -294,10 +356,6 @@ final class BrowsingDigest {
         if (d.recentBookmarks.size() > 30) {
             d.recentBookmarks = new ArrayList<>(d.recentBookmarks.subList(0, 30));
         }
-
-        List<DomainStat> hv = new ArrayList<>(hosts.values());
-        hv.sort((a, b) -> a.visits != b.visits ? Integer.compare(b.visits, a.visits) : a.host.compareTo(b.host));
-        d.topHosts = hv.size() > 25 ? new ArrayList<>(hv.subList(0, 25)) : hv;
 
         // 세션 · 공백 (30분 넘게 쉬면 새 세션)
         if (!stamps.isEmpty()) {
@@ -443,11 +501,26 @@ final class BrowsingDigest {
             }
             o.append("\n[스킴 분포]\n");
             schemes.forEach(e -> o.append("  ").append(e.getKey()).append(' ').append(e.getValue()).append('\n'));
-            o.append("\n[상위 도메인]\n");
-            for (DomainStat h : topHosts) {
-                o.append("  ").append(h.host).append("  ").append(h.visits).append("회");
+            o.append("\n[상위 도메인 — naver.com 처럼 하위 도메인을 합산한 방문 수]\n");
+            for (Rank h : topDomains) {
+                o.append("  ").append(h.key).append("  ").append(h.visits).append("회");
                 if (h.first > 0) {
                     o.append("  (처음 ").append(time(h.first)).append(" · 마지막 ").append(time(h.last)).append(')');
+                }
+                String subs = h.hostBreakdown(3);
+                if (!subs.isEmpty()) {
+                    o.append("  ← ").append(subs);
+                }
+                o.append('\n');
+            }
+            o.append("\n[상위 사이트·페이지 — URL(링크)별 방문 수]\n");
+            for (Rank p : topPages) {
+                o.append("  ").append(BrowsingAnalysis.clip(p.key, 120)).append("  ").append(p.visits).append("회");
+                if (!p.title.isEmpty()) {
+                    o.append("  ").append(BrowsingAnalysis.clip(p.title, 50));
+                }
+                if (p.last > 0) {
+                    o.append("  (마지막 ").append(time(p.last)).append(')');
                 }
                 o.append('\n');
             }

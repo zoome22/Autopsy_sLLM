@@ -71,6 +71,7 @@ public final class AgentTopComponent extends TopComponent {
     private final Transcript transcript = new Transcript();
     private final JComboBox<DataSourceItem> dataSources = new JComboBox<>();
     private final JComboBox<String> models = new JComboBox<>();
+    private final JButton downloadModelButton = new JButton("모델 다운로드…");
     private final JButton settingsButton = new JButton("⚙ 연결 설정");
     private final JLabel statusDot = new JLabel("●");
     private final JLabel statusText = new JLabel(" ");
@@ -216,6 +217,7 @@ public final class AgentTopComponent extends TopComponent {
         bar.add(new JLabel("  모델"));
         models.setPrototypeDisplayValue("Qwen_Qwen3.5-9B-Q4_K_M.gguf····");
         bar.add(models);
+        bar.add(downloadModelButton);
         bar.add(settingsButton);
 
         JPanel status = new JPanel(new BorderLayout(6, 0));
@@ -301,6 +303,12 @@ public final class AgentTopComponent extends TopComponent {
                 prepare();
             }
         });
+        downloadModelButton.addActionListener(e -> {
+            String dir = SllmSettings.modelDir();
+            if (!dir.isEmpty() && ModelDownloadDialog.show(downloadModelButton, new File(dir))) {
+                prepare();
+            }
+        });
         dataSources.addActionListener(e -> {
             if (!quiet) {
                 prepare();
@@ -325,6 +333,8 @@ public final class AgentTopComponent extends TopComponent {
         boolean idle = s != State.BUSY && s != State.GENERATING;
         dataSources.setEnabled(idle);
         models.setEnabled(idle && models.getItemCount() > 0);
+        downloadModelButton.setVisible(SllmSettings.isLocal() && !SllmSettings.modelDir().isEmpty());
+        downloadModelButton.setEnabled(idle);
         settingsButton.setEnabled(idle);
         newChatButton.setEnabled(ready);
         input.setEnabled(ready);
@@ -697,7 +707,7 @@ public final class AgentTopComponent extends TopComponent {
                     transcript.endAnswer();
                     inReasoning = false;
                     status(AMBER, "기록 조회 중…", null, null);
-                    transcript.block(Transcript.Kind.TOOL, "🔎 " + describeTool(name, args));
+                    transcript.block(Transcript.Kind.TOOL, "🔎 " + describeTool(name, args, data));
                 });
             }
 
@@ -784,14 +794,14 @@ public final class AgentTopComponent extends TopComponent {
         }.execute();
     }
 
-    /** 도구 호출을 사람이 읽는 문장으로. */
+    /** 도구 호출을 사람이 읽는 문장으로. 종류는 Autopsy 트리에 보이는 이름으로 바꾼다. */
     @SuppressWarnings("unchecked")
-    private static String describeTool(String name, Object args) {
+    private static String describeTool(String name, Object args, BrowsingAnalysis data) {
         Map<String, Object> m = args instanceof Map ? (Map<String, Object>) args : new HashMap<>();
         switch (name) {
             case "search_records": {
                 StringBuilder b = new StringBuilder("기록 검색");
-                appendArg(b, m, "artifact", "종류");
+                appendKind(b, m, "artifact", data);
                 appendArg(b, m, "keyword", "키워드");
                 appendArg(b, m, "host", "사이트");
                 if (m.get("time_from") != null || m.get("time_to") != null) {
@@ -802,14 +812,36 @@ public final class AgentTopComponent extends TopComponent {
             }
             case "host_activity":
                 return "사이트 기록 모으기 · " + m.getOrDefault("host", "");
+            case "top_visited": {
+                Object u = m.get("unit");
+                StringBuilder b = new StringBuilder("방문 순위 · ").append(
+                        "domain".equals(u) ? "도메인 단위" : "page".equals(u) ? "사이트·페이지(URL) 단위" : "도메인 + 사이트·페이지(URL)");
+                appendArg(b, m, "host", "사이트");
+                if (m.get("time_from") != null || m.get("time_to") != null) {
+                    b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
+                            .append(m.getOrDefault("time_to", "끝"));
+                }
+                return b.append(" · 상위 ").append(m.getOrDefault("limit", 10)).toString();
+            }
+            case "search_terms": {
+                StringBuilder b = new StringBuilder("검색어 모아 보기");
+                appendArg(b, m, "keyword", "키워드");
+                if (m.get("time_from") != null || m.get("time_to") != null) {
+                    b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
+                            .append(m.getOrDefault("time_to", "끝"));
+                }
+                return b.toString();
+            }
             case "get_findings":
                 return "안티포렌식 룰 탐지 결과 확인";
-            case "semantic_search":
-                return "RAG 검색 · " + m.getOrDefault("query", "")
-                        + (m.get("artifact") != null && !"any".equals(m.get("artifact")) ? " · 종류 " + m.get("artifact") : "");
+            case "semantic_search": {
+                StringBuilder b = new StringBuilder("RAG 검색 · ").append(m.getOrDefault("query", ""));
+                appendKind(b, m, "artifact", data);
+                return b.toString();
+            }
             case "search_artifacts": {
                 StringBuilder b = new StringBuilder("아티팩트 검색");
-                appendArg(b, m, "type", "종류");
+                appendKind(b, m, "type", data);
                 appendArg(b, m, "keyword", "키워드");
                 if (m.get("time_from") != null || m.get("time_to") != null) {
                     b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
@@ -822,6 +854,16 @@ public final class AgentTopComponent extends TopComponent {
             default:
                 return name + " " + m;
         }
+    }
+
+    /** 종류 인자(history · prog_run 등)를 Autopsy 이름(Web History · Run Programs 등)으로 붙인다. */
+    private static void appendKind(StringBuilder b, Map<String, Object> m, String key, BrowsingAnalysis data) {
+        Object v = m.get(key);
+        String s = v == null ? "" : String.valueOf(v).trim();
+        if (s.isEmpty() || "any".equalsIgnoreCase(s)) {
+            return;
+        }
+        b.append(" · 종류 ").append(data == null ? s : data.artifactLabel(s));
     }
 
     private static void appendArg(StringBuilder b, Map<String, Object> m, String key, String label) {

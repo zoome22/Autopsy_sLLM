@@ -26,7 +26,7 @@ public final class SelfTest {
         String report = a.report();
         check("HIS-002 안티포렌식 어휘(ccleaner)", report.contains("HIS-002") && report.contains("ccleaner"));
         check("HIS-003 다운로드 출처가 방문 기록에 없음(mega.nz)", report.contains("HIS-003") && report.contains("mega.nz"));
-        check("인벤토리", a.inventory().contains("history") && a.inventory().contains("download 2건"));
+        check("인벤토리", a.inventory().contains("Web History") && a.inventory().contains("Web Downloads 2건"));
 
         // 선조회
         check("날짜 + 시간대 → 그날 밤 기록 검색",
@@ -81,12 +81,16 @@ public final class SelfTest {
         withEngine.delete();
         noEngine.delete();
 
+        modelLinks();
+
         // JSON
         Object back = MiniJson.parse(MiniJson.stringify(MiniJson.obj("a", "한글 \"따옴표\"\n", "n", 3, "b", true)));
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));
 
         semantic(a);
         others();
+        ranking();
+        kinds();
 
         if (args.length > 0 && !args[0].isEmpty()) {
             live(a, args[0]);
@@ -94,6 +98,32 @@ public final class SelfTest {
         System.out.println();
         System.out.println(failed == 0 ? "모두 통과 (" + passed + ")" : "실패 " + failed + " / " + (passed + failed));
         System.exit(failed == 0 ? 0 : 1);
+    }
+
+    private static void modelLinks() {
+        String hf = "https://huggingface.co/owner/models";
+        EngineInstaller.ModelLink link = EngineInstaller.chatModelLink(hf + "/blob/main/gguf/Chat%20Q4.gguf#download");
+        check("모델 다운로드: 파일 페이지를 다운로드 주소로 바꿈",
+                link.fileName().equals("Chat Q4.gguf")
+                && link.url().toString().equals(hf + "/resolve/main/gguf/Chat%20Q4.gguf?download=true"));
+        check("모델 다운로드: 직접 다운로드 링크도 받음",
+                EngineInstaller.chatModelLink(hf + "/resolve/main/gguf/Chat%20Q4.gguf?download=true").equals(link));
+        check("모델 다운로드: 저장소 링크와 다른 호스트는 거절",
+                rejectsModelLink(hf) && rejectsModelLink("https://example.org/owner/models/resolve/main/chat.gguf"));
+        check("모델 다운로드: 파일 이름에 인코딩된 경로 구분자를 거절",
+                rejectsModelLink(hf + "/resolve/main/..%2Fchat.gguf") && rejectsModelLink(hf + "/resolve/main/..%5Cchat.gguf"));
+        check("모델 다운로드: RAG·분할 파일은 제외",
+                rejectsModelLink(hf + "/resolve/main/example-embedding.gguf")
+                && rejectsModelLink(hf + "/resolve/main/chat-00001-of-00002.gguf"));
+    }
+
+    private static boolean rejectsModelLink(String link) {
+        try {
+            EngineInstaller.chatModelLink(link);
+            return false;
+        } catch (IllegalArgumentException ex) {
+            return true;
+        }
     }
 
     /** 떠 있는 서버에 한 질문을 보내 근거가 답에 들어가는지 본다. */
@@ -200,7 +230,9 @@ public final class SelfTest {
         check("요약 질문 → 의미 검색 안 함", a.prefetch("전체 활동을 요약해줘").isEmpty());
         check("'PC 정리 프로그램' 은 주제 질문", a.prefetch("PC 정리 프로그램 받은 적 있어?").stream()
                 .anyMatch(c -> c[0].equals("semantic_search")));
-        check("'정리해줘' 는 의미 검색 안 함", a.prefetch("검색어를 정리해줘").isEmpty());
+        check("'검색어를 정리해줘' 는 의미 검색 대신 검색어 모아 보기",
+                hasCall(a.prefetch("검색어를 정리해줘"), "search_terms", "")
+                && !hasCall(a.prefetch("검색어를 정리해줘"), "semantic_search", ""));
         a.semantic = null;
     }
 
@@ -224,6 +256,20 @@ public final class SelfTest {
         check("표시 이름 + 키워드", run.contains("일치 2건") && run.contains("CCLEANER64.EXE"));
         check("모르는 종류면 있는 종류를 알려 줌",
                 a.runTool("search_artifacts", "{\"type\":\"zzz\"}").contains("prog_run"));
+
+        String lnk = "X:\\" + new String(new char[]{0xFFC0, 0xFFE5, 0xFFC8, 0xFFEF, ' ', 0xFFC6, 0xFFC4, 0xFFC3, 0xFFE2,
+            0xFFBC, 0xFFD2}) + ".PNG";
+        check("깨진 ANSI 파일 이름 복원", "X:\\장흥 파출소.PNG".equals(CaseRecord.repairAnsi(lnk)));
+        check("정상 이름은 그대로", "사진 편집.png".equals(CaseRecord.repairAnsi("사진 편집.png"))
+                && "C:\\a.exe".equals(CaseRecord.repairAnsi("C:\\a.exe")));
+        check("종류 이름을 Autopsy 이름으로", "Run Programs".equals(a.artifactLabel("prog_run"))
+                && "Web History".equals(a.artifactLabel("history")) && "전체".equals(a.artifactLabel("any"))
+                && "zzz".equals(a.artifactLabel("zzz")));
+        String none = a.runTool("search_artifacts", "{\"type\":\"prog_run\",\"keyword\":\"사진 편집\"}");
+        check("0건 조건도 Autopsy 이름", none.contains("종류 Run Programs, 키워드 사진 편집") && !none.contains("type="));
+        check("결과 줄도 Autopsy 이름", a.runTool("search_records", "{\"artifact\":\"history\",\"limit\":1}")
+                .contains("[Web History]"));
+        check("Web History 로도 조회", a.runTool("search_records", "{\"artifact\":\"Web Downloads\"}").contains("일치 2건"));
 
         String tl = a.runTool("timeline", "{\"time_from\":\"2024-03-11 23:00\",\"time_to\":\"2024-03-11 23:59\"}");
         check("timeline 이 웹과 실행 기록을 함께 시각순으로",
@@ -268,9 +314,137 @@ public final class SelfTest {
         idx.build(SelfTest::fakeEmbed, null, "fake", m -> { });
         a.semantic = idx;
         String sem = a.runTool("semantic_search", "{\"query\":\"sandisk usb\",\"artifact\":\"other\"}");
-        check("의미 검색이 기타 아티팩트도 찾음", sem.contains("SanDisk") && sem.contains("device_attached"));
+        check("의미 검색이 기타 아티팩트도 찾음", sem.contains("SanDisk") && sem.contains("[USB Device Attached]") && !sem.contains("device_attached"));
         check("의미 검색 종류 목록에 other", a.toolDefinitions().toString().contains("other"));
         a.semantic = null;
+    }
+
+    /** 방문 순위: 도메인(naver.com) 단위와 사이트·페이지(URL) 단위, 질문 어휘로 고르기, 근거. */
+    private static void ranking() {
+        check("도메인: 하위 도메인은 등록 도메인으로", WebRecord.domainOf("news.naver.com").equals("naver.com")
+                && WebRecord.domainOf("www.naver.com").equals("naver.com"));
+        check("도메인: co.kr · github.io 는 한 단계 더", WebRecord.domainOf("shop.example.co.kr").equals("example.co.kr")
+                && WebRecord.domainOf("kim.github.io").equals("kim.github.io")
+                && WebRecord.domainOf("10.0.0.1").equals("10.0.0.1"));
+        check("페이지 키: #조각만 뗌", WebRecord.pageOf("https://a.com/x?id=1#top").equals("https://a.com/x?id=1"));
+
+        check("'사이트' → URL 단위", "page".equals(BrowsingAnalysis.rankRequest("가장 많이 방문한 사이트는?").get("unit")));
+        check("'도메인' → 도메인 단위", "domain".equals(BrowsingAnalysis.rankRequest("제일 많이 접속한 도메인 알려줘").get("unit")));
+        check("'페이지' · '링크' → URL 단위", "page".equals(BrowsingAnalysis.rankRequest("자주 들어간 페이지 링크").get("unit")));
+        check("단위 말이 없으면 둘 다", "both".equals(BrowsingAnalysis.rankRequest("어디 제일 많이 들어갔어?").get("unit")));
+        check("둘 다 말하면 둘 다", "both".equals(BrowsingAnalysis.rankRequest("가장 많이 방문한 사이트와 도메인").get("unit")));
+        check("'상위 5개' → 5개", Long.valueOf(5).equals(((Number) BrowsingAnalysis.rankRequest("상위 5개 도메인").get("limit")).longValue()));
+        check("기본은 10개(한 곳만이 아님)", ((Number) BrowsingAnalysis.rankRequest("가장 많이 방문한 사이트는?").get("limit")).intValue() == 10);
+        check("검색어 · 시간대 순위는 방문 순위 아님", BrowsingAnalysis.rankRequest("가장 많이 검색한 검색어는?") == null
+                && BrowsingAnalysis.rankRequest("가장 많이 방문한 시간대는?") == null
+                && BrowsingAnalysis.rankRequest("메가에서 뭐 받았어?") == null);
+
+        List<WebRecord> r = new ArrayList<>();
+        long id = 500;
+        for (int i = 0; i < 4; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 9, 0), "https://www.naver.com/", "NAVER", id++));
+        }
+        for (int i = 0; i < 3; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 10, 0), "https://news.naver.com/article/1", "뉴스 기사", id++));
+        }
+        for (int i = 0; i < 2; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 11, 0), "https://blog.naver.com/kim/123", "김의 블로그", id++));
+        }
+        for (int i = 0; i < 6; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 12, 0),
+                    "https://shop.example.co.kr/item?id=1" + (i % 2 == 0 ? "" : "#review"), "상품 1", id++));
+        }
+        r.add(rec(WebRecord.Kind.HISTORY, at(3, 8, 12, 0), "https://shop.example.co.kr/item?id=12", "상품 12", id++));
+        for (int i = 0; i < 5; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 11, 13, i), "https://cafe.daum.net/x", "다음 카페", id++));
+        }
+        r.add(rec(WebRecord.Kind.COOKIE, at(3, 1, 9, 0), "https://ads.example.org/", "id", id++));
+        BrowsingAnalysis a = new BrowsingAnalysis(r, KST);
+
+        String sys = a.systemPrompt(null);
+        check("집계에 도메인 · URL 두 순위", sys.contains("[상위 도메인") && sys.contains("naver.com  9회")
+                && sys.contains("[상위 사이트·페이지") && sys.contains("https://shop.example.co.kr/item?id=1  6회"));
+
+        check("'사이트' 질문 → top_visited(page) 선조회",
+                hasCall(a.prefetch("가장 많이 방문한 사이트는?"), "top_visited", "\"page\""));
+        List<String[]> nav = a.prefetch("네이버에서 가장 많이 본 페이지는?");
+        check("사이트 이름이 있으면 순위를 그 사이트로 좁히고 host_activity 는 안 부름",
+                hasCall(nav, "top_visited", "naver.com") && !hasCall(nav, "host_activity", ""));
+        List<String[]> day = a.prefetch("3월 11일에 가장 많이 방문한 도메인은?");
+        check("날짜가 있으면 그날 순위(타임라인 대신)",
+                hasCall(day, "top_visited", "2024-03-11 00:00") && hasCall(day, "top_visited", "\"domain\"")
+                && !hasCall(day, "search_records", ""));
+
+        String dom = a.runTool("top_visited", "{\"unit\":\"domain\"}");
+        check("도메인 순위: 하위 도메인 합산 · 여러 개 · 많은 순",
+                dom.contains("1. naver.com  9회") && dom.contains("2. example.co.kr  7회") && dom.contains("3. daum.net  5회")
+                && dom.contains("news.naver.com 3") && !dom.contains("[사이트·페이지"));
+        String page = a.runTool("top_visited", "{\"unit\":\"page\",\"limit\":3}");
+        check("URL 순위: 링크 단위 · #조각 합침 · 제목 · 시각",
+                page.contains("1. https://shop.example.co.kr/item?id=1  6회 | 상품 1 | 처음 2024-03-01 12:00")
+                && page.contains("2. https://cafe.daum.net/x  5회") && page.contains("3. https://www.naver.com/  4회")
+                && !page.contains("item?id=12") && !page.contains("[도메인"));
+        String both = a.runTool("top_visited", "{}");
+        check("단위 없으면 두 순위 모두", both.contains("[도메인") && both.contains("[사이트·페이지"));
+        check("host 로 좁히기", a.runTool("top_visited", "{\"unit\":\"page\",\"host\":\"naver.com\"}").contains("고유 URL 3개"));
+        check("기간으로 좁히기", a.runTool("top_visited",
+                "{\"unit\":\"domain\",\"time_from\":\"2024-03-11\",\"time_to\":\"2024-03-11\"}").contains("고유 도메인 1개"));
+
+        // 근거: 순위 항목 이름만 나와도 그 항목의 마지막 방문 행
+        List<Evidence.Item> ev = a.evidence("1. naver.com 9회\n2. example.co.kr 7회");
+        check("근거: 순위의 도메인 → 마지막 방문 행", ev.size() == 2 && ev.stream().allMatch(e -> e.label.equals("Web History")));
+        check("근거: 다른 하위 도메인 언급은 그 도메인이 아님(news.naver.com ≠ naver.com 순위)",
+                a.evidence("news.naver.com 을 봤습니다").isEmpty());
+        List<Evidence.Item> pe = a.evidence("가장 많이 방문한 사이트는 https://shop.example.co.kr/item?id=1 (6회) 입니다.");
+        check("근거: 순위의 URL → 그 페이지 행", pe.size() == 1 && pe.get(0).text.contains("상품 1"));
+        check("근거: 더 긴 다른 URL 은 아님", a.evidence("https://shop.example.co.kr/item?id=13 를 봤습니다").isEmpty());
+        check("근거: 모델이 루트 URL 을 도메인처럼 적어도", !a.evidence("www.naver.com 4회").isEmpty());
+        a.resetEvidence();
+        check("새 대화면 순위 근거도 비움", a.evidence("naver.com 9회").isEmpty());
+
+        // 근거 수 = 답에 나온 순위 항목 수(처음 · 마지막 방문 두 행이 아니라 마지막 한 행), 순위 차례로
+        a.runTool("top_visited", "{\"unit\":\"page\",\"limit\":3}");
+        String listed = "1. https://shop.example.co.kr/item?id=1 6회 (처음 2024-03-01 12:00 · 마지막 2024-03-06 12:00)\n"
+                + "2. https://cafe.daum.net/x 5회 (처음 2024-03-11 13:00 · 마지막 2024-03-11 13:04)\n"
+                + "3. https://www.naver.com/ 4회 (처음 2024-03-01 09:00 · 마지막 2024-03-04 09:00)";
+        List<Evidence.Item> three = a.evidence(listed);
+        check("근거: 순위 3개 → 근거 3개(처음 방문 행은 안 붙음)", three.size() == 3);
+        check("근거: 순위 차례로", three.size() == 3 && three.get(0).text.contains("상품 1")
+                && three.get(1).text.contains("다음 카페") && three.get(2).text.contains("NAVER"));
+
+        // 순위를 조회했는데 답에 순위 항목이 하나도 없으면 코드 집계를 붙인다
+        check("순위가 빠진 답 → 덧붙일 순위", a.missingRanking(
+                "'어디 제일 많이 들어갔어?'라는 질문은 'both' 기준으로 답변하면 됩니다.") != null);
+        check("1위만 말한 답 → 덧붙일 순위", a.missingRanking("가장 많이 방문한 사이트는 https://shop.example.co.kr/item?id=1 입니다.") != null);
+        check("순위를 다 옮긴 답은 그대로", a.missingRanking(listed) == null);
+        a.startTurn();
+        check("순위를 조회하지 않은 질문은 그대로", a.missingRanking("안녕하세요") == null);
+        a.runTool("top_visited", "{\"unit\":\"both\",\"limit\":3}");
+        String part = a.missingRanking("도메인은 naver.com 이 1위입니다.\n" + listed);
+        check("다 옮긴 묶음(URL)은 빼고 빠진 묶음(도메인)만 덧붙임", part != null
+                && part.contains("[도메인 단위") && !part.contains("[사이트·페이지"));
+        a.startTurn();
+    }
+
+    /** "검색어를 정리해줘" 처럼 종류 전체를 묻는 질문: 선조회로 개별 행을 보여 근거 아티팩트가 붙게 한다. */
+    private static void kinds() {
+        BrowsingAnalysis a = new BrowsingAnalysis(sample(), KST);
+        check("다운로드 목록 → 다운로드 행 선조회", hasCall(a.prefetch("다운로드 받은 파일 목록 보여줘"), "search_records", "\"download\""));
+        check("북마크 정리 → 북마크 행 선조회", hasCall(a.prefetch("북마크 정리해줘"), "search_records", "\"bookmark\""));
+        check("예/아니오 질문은 종류 전체를 안 가져옴", !hasCall(a.prefetch("다운로드한 적 있어?"), "search_records", "download"));
+        check("가장 많이 검색한 검색어 → 검색어 모아 보기", hasCall(a.prefetch("가장 많이 검색한 검색어는?"), "search_terms", ""));
+        List<String[]> day = a.prefetch("3월 11일 검색어 정리해줘");
+        check("날짜가 있으면 그날 검색어만(날짜 조회 대신)",
+                hasCall(day, "search_terms", "2024-03-11 00:00") && !hasCall(day, "search_records", ""));
+
+        String terms = a.runTool("search_terms", "{}");
+        check("search_terms: 고유 검색어 · 횟수 · 시각", terms.contains("고유 검색어 2개")
+                && terms.contains("\"mega 업로드 방법\"  1회 | 2024-03-11 22:10 | google.com"));
+        check("search_terms: 키워드로 좁히기", a.runTool("search_terms", "{\"keyword\":\"ccleaner\"}").contains("고유 검색어 1개"));
+        List<Evidence.Item> ev = a.evidence("주요 검색어는 'ccleaner 사용법' 과 'mega 업로드 방법' 입니다.");
+        check("근거: 답에 나온 검색어마다 한 행, 검색어 순위 차례로", ev.size() == 2
+                && ev.get(0).label.equals("Web Search") && ev.get(0).text.contains("ccleaner 사용법"));
+        a.resetEvidence();
     }
 
     private static List<CaseRecord> otherSample() {

@@ -92,7 +92,7 @@ final class ArtifactLoader {
             if (v == null || v.trim().isEmpty()) {
                 continue;
             }
-            v = v.replaceAll("\\s+", " ").trim();
+            v = CaseRecord.repairAnsi(v).replaceAll("\\s+", " ").trim();
             put(fields, name, v.length() <= MAX_VALUE ? v : v.substring(0, MAX_VALUE) + "…");
         }
         long time = 0;

@@ -62,6 +62,7 @@ public final class SelfTest {
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));
 
         semantic(a);
+        ranking();
 
         if (args.length > 0 && !args[0].isEmpty()) {
             live(a, args[0]);
@@ -177,6 +178,105 @@ public final class SelfTest {
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("'정리해줘' 는 의미 검색 안 함", a.prefetch("검색어를 정리해줘").isEmpty());
         a.semantic = null;
+    }
+
+    /** 방문 순위: 도메인(naver.com) 단위와 사이트·페이지(URL) 단위, 질문 어휘로 고르기, 근거. */
+    private static void ranking() {
+        check("도메인: 하위 도메인은 등록 도메인으로", WebRecord.domainOf("news.naver.com").equals("naver.com")
+                && WebRecord.domainOf("www.naver.com").equals("naver.com"));
+        check("도메인: co.kr · github.io 는 한 단계 더", WebRecord.domainOf("shop.example.co.kr").equals("example.co.kr")
+                && WebRecord.domainOf("kim.github.io").equals("kim.github.io")
+                && WebRecord.domainOf("10.0.0.1").equals("10.0.0.1"));
+        check("페이지 키: #조각만 뗌", WebRecord.pageOf("https://a.com/x?id=1#top").equals("https://a.com/x?id=1"));
+
+        check("'사이트' → URL 단위", "page".equals(BrowsingAnalysis.rankRequest("가장 많이 방문한 사이트는?").get("unit")));
+        check("'도메인' → 도메인 단위", "domain".equals(BrowsingAnalysis.rankRequest("제일 많이 접속한 도메인 알려줘").get("unit")));
+        check("'페이지' · '링크' → URL 단위", "page".equals(BrowsingAnalysis.rankRequest("자주 들어간 페이지 링크").get("unit")));
+        check("단위 말이 없으면 둘 다", "both".equals(BrowsingAnalysis.rankRequest("어디 제일 많이 들어갔어?").get("unit")));
+        check("둘 다 말하면 둘 다", "both".equals(BrowsingAnalysis.rankRequest("가장 많이 방문한 사이트와 도메인").get("unit")));
+        check("'상위 5개' → 5개", Long.valueOf(5).equals(((Number) BrowsingAnalysis.rankRequest("상위 5개 도메인").get("limit")).longValue()));
+        check("기본은 10개(한 곳만이 아님)", ((Number) BrowsingAnalysis.rankRequest("가장 많이 방문한 사이트는?").get("limit")).intValue() == 10);
+        check("검색어 · 시간대 순위는 방문 순위 아님", BrowsingAnalysis.rankRequest("가장 많이 검색한 검색어는?") == null
+                && BrowsingAnalysis.rankRequest("가장 많이 방문한 시간대는?") == null
+                && BrowsingAnalysis.rankRequest("메가에서 뭐 받았어?") == null);
+
+        List<WebRecord> r = new ArrayList<>();
+        long id = 500;
+        for (int i = 0; i < 4; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 9, 0), "https://www.naver.com/", "NAVER", id++));
+        }
+        for (int i = 0; i < 3; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 10, 0), "https://news.naver.com/article/1", "뉴스 기사", id++));
+        }
+        for (int i = 0; i < 2; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 11, 0), "https://blog.naver.com/kim/123", "김의 블로그", id++));
+        }
+        for (int i = 0; i < 6; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 1 + i, 12, 0),
+                    "https://shop.example.co.kr/item?id=1" + (i % 2 == 0 ? "" : "#review"), "상품 1", id++));
+        }
+        r.add(rec(WebRecord.Kind.HISTORY, at(3, 8, 12, 0), "https://shop.example.co.kr/item?id=12", "상품 12", id++));
+        for (int i = 0; i < 5; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 11, 13, i), "https://cafe.daum.net/x", "다음 카페", id++));
+        }
+        r.add(rec(WebRecord.Kind.COOKIE, at(3, 1, 9, 0), "https://ads.example.org/", "id", id++));
+        BrowsingAnalysis a = new BrowsingAnalysis(r, KST);
+
+        String sys = a.systemPrompt(null);
+        check("집계에 도메인 · URL 두 순위", sys.contains("[상위 도메인") && sys.contains("naver.com  9회")
+                && sys.contains("[상위 사이트·페이지") && sys.contains("https://shop.example.co.kr/item?id=1  6회"));
+
+        check("'사이트' 질문 → top_visited(page) 선조회",
+                hasCall(a.prefetch("가장 많이 방문한 사이트는?"), "top_visited", "\"page\""));
+        List<String[]> nav = a.prefetch("네이버에서 가장 많이 본 페이지는?");
+        check("사이트 이름이 있으면 순위를 그 사이트로 좁히고 host_activity 는 안 부름",
+                hasCall(nav, "top_visited", "naver.com") && !hasCall(nav, "host_activity", ""));
+        List<String[]> day = a.prefetch("3월 11일에 가장 많이 방문한 도메인은?");
+        check("날짜가 있으면 그날 순위(타임라인 대신)",
+                hasCall(day, "top_visited", "2024-03-11 00:00") && hasCall(day, "top_visited", "\"domain\"")
+                && !hasCall(day, "search_records", ""));
+
+        String dom = a.runTool("top_visited", "{\"unit\":\"domain\"}");
+        check("도메인 순위: 하위 도메인 합산 · 여러 개 · 많은 순",
+                dom.contains("1. naver.com  9회") && dom.contains("2. example.co.kr  7회") && dom.contains("3. daum.net  5회")
+                && dom.contains("news.naver.com 3") && !dom.contains("[사이트·페이지"));
+        String page = a.runTool("top_visited", "{\"unit\":\"page\",\"limit\":3}");
+        check("URL 순위: 링크 단위 · #조각 합침 · 제목 · 시각",
+                page.contains("1. https://shop.example.co.kr/item?id=1  6회 | 상품 1 | 처음 2024-03-01 12:00")
+                && page.contains("2. https://cafe.daum.net/x  5회") && page.contains("3. https://www.naver.com/  4회")
+                && !page.contains("item?id=12") && !page.contains("[도메인"));
+        String both = a.runTool("top_visited", "{}");
+        check("단위 없으면 두 순위 모두", both.contains("[도메인") && both.contains("[사이트·페이지"));
+        check("host 로 좁히기", a.runTool("top_visited", "{\"unit\":\"page\",\"host\":\"naver.com\"}").contains("고유 URL 3개"));
+        check("기간으로 좁히기", a.runTool("top_visited",
+                "{\"unit\":\"domain\",\"time_from\":\"2024-03-11\",\"time_to\":\"2024-03-11\"}").contains("고유 도메인 1개"));
+
+        // 답에 순위 항목이 적혔는지 보는 이름 비교
+        check("이름: 도메인이 낱말로 나오면 언급", BrowsingDigest.mentions("1. naver.com 9회", "naver.com"));
+        check("이름: 다른 하위 도메인은 그 도메인이 아님(news.naver.com ≠ naver.com)",
+                !BrowsingDigest.mentions("news.naver.com 을 봤습니다", "naver.com"));
+        check("이름: 더 긴 다른 URL 은 아님", !BrowsingDigest.mentions("https://shop.example.co.kr/item?id=13 를 봤습니다",
+                "https://shop.example.co.kr/item?id=1"));
+        check("이름: 루트 URL 을 도메인처럼 적어도", BrowsingDigest.nameVariants("https://www.naver.com/").contains("naver.com"));
+
+        a.startTurn(); // 새 질문
+        a.runTool("top_visited", "{\"unit\":\"page\",\"limit\":3}");
+        String listed = "1. https://shop.example.co.kr/item?id=1 6회 (처음 2024-03-01 12:00 · 마지막 2024-03-06 12:00)\n"
+                + "2. https://cafe.daum.net/x 5회 (처음 2024-03-11 13:00 · 마지막 2024-03-11 13:04)\n"
+                + "3. https://www.naver.com/ 4회 (처음 2024-03-01 09:00 · 마지막 2024-03-04 09:00)";
+
+        // 순위를 조회했는데 답에 순위 항목이 하나도 없으면 코드 집계를 붙인다
+        check("순위가 빠진 답 → 덧붙일 순위", a.missingRanking(
+                "'어디 제일 많이 들어갔어?'라는 질문은 'both' 기준으로 답변하면 됩니다.") != null);
+        check("1위만 말한 답 → 덧붙일 순위", a.missingRanking("가장 많이 방문한 사이트는 https://shop.example.co.kr/item?id=1 입니다.") != null);
+        check("순위를 다 옮긴 답은 그대로", a.missingRanking(listed) == null);
+        a.startTurn();
+        check("순위를 조회하지 않은 질문은 그대로", a.missingRanking("안녕하세요") == null);
+        a.runTool("top_visited", "{\"unit\":\"both\",\"limit\":3}");
+        String part = a.missingRanking("도메인은 naver.com 이 1위입니다.\n" + listed);
+        check("다 옮긴 묶음(URL)은 빼고 빠진 묶음(도메인)만 덧붙임", part != null
+                && part.contains("[도메인 단위") && !part.contains("[사이트·페이지"));
+        a.startTurn();
     }
 
     private static float[][] fakeEmbed(List<String> texts) {

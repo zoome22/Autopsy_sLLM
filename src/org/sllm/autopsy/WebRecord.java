@@ -103,6 +103,46 @@ final class WebRecord {
         return url.substring(0, p).toLowerCase(Locale.ROOT);
     }
 
+    /** 국가 도메인 아래 2단계 이름(co.kr · ac.jp · com.au 등). */
+    private static final java.util.Set<String> SECOND_LEVEL = java.util.Set.of(
+            "co", "or", "go", "ac", "ne", "re", "pe", "ms", "hs", "es", "kg", "sc", "mil",
+            "com", "net", "org", "gov", "edu", "ltd", "plc", "nhs", "gen", "biz", "info", "nom",
+            "seoul", "busan", "daegu", "incheon", "gwangju", "daejeon", "ulsan", "gyeonggi");
+    /** 아래 이름마다 운영자가 다른 호스팅 주소(github.io 의 사용자 · blogspot.com 의 블로그). */
+    private static final java.util.Set<String> SHARED_HOSTING = java.util.Set.of(
+            "github.io", "blogspot.com", "pages.dev", "vercel.app", "netlify.app", "herokuapp.com",
+            "web.app", "firebaseapp.com", "azurewebsites.net", "tistory.com");
+
+    /**
+     * 등록 도메인(news.naver.com → naver.com, mail.daum.co.kr → daum.co.kr). "도메인" 단위 집계에 쓴다.
+     * IP 주소 · 한 단어 호스트는 그대로.
+     */
+    static String domainOf(String host) {
+        String h = normalizeHost(host);
+        if (h.isEmpty() || h.matches("[0-9.]+") || h.contains(":") || h.indexOf('.') < 0) {
+            return h;
+        }
+        String[] p = h.split("\\.");
+        int n = p.length;
+        int keep = 2;
+        String last2 = p[n - 2] + "." + p[n - 1];
+        if (SHARED_HOSTING.contains(last2)) {
+            keep = 3;
+        } else if (p[n - 1].length() == 2 && SECOND_LEVEL.contains(p[n - 2])) {
+            keep = 3;
+        }
+        if (n <= keep) {
+            return h;
+        }
+        return String.join(".", java.util.Arrays.copyOfRange(p, n - keep, n));
+    }
+
+    /** 사이트 · 페이지(링크) 단위 집계의 키: URL 에서 #조각만 뗀다. */
+    static String pageOf(String url) {
+        int f = url.indexOf('#');
+        return f >= 0 ? url.substring(0, f) : url;
+    }
+
     /** host 가 want 이거나 그 하위 도메인이면 true. */
     static boolean hostMatches(String host, String want) {
         if (want.isEmpty() || host.equals(want)) {

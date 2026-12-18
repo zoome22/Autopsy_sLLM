@@ -56,6 +56,10 @@ final class BrowsingAnalysis {
     /** 의미 검색 색인. 이 PC 실행에서 색인을 만들기 시작하면 붙는다(null 이면 도구도 없음). */
     volatile SemanticIndex semantic;
     private final ZoneId zone;
+    /** 이번 질문에서 top_visited 가 낸 결과(없으면 null). 답에 순위가 빠졌는지 볼 때 쓴다. */
+    private volatile String rankHeader;
+    /** 순위 묶음(도메인 · 사이트·페이지)마다 {글, 항목 키 목록}. */
+    private final List<Object[]> rankSections = Collections.synchronizedList(new ArrayList<>());
 
     BrowsingAnalysis(List<WebRecord> input, ZoneId zone) {
         this.zone = zone;
@@ -135,6 +139,43 @@ final class BrowsingAnalysis {
         return b.toString();
     }
 
+    /** 새 질문을 받을 때 부른다. */
+    void startTurn() {
+        rankHeader = null;
+        rankSections.clear();
+    }
+
+    /**
+     * 이번 질문에서 방문 순위를 조회했는데 답이 순위 항목을 다 옮기지 않았으면 답에 덧붙일 코드 집계 순위, 다 옮겼으면 null.
+     * 작은 모델은 1위만 말하거나, "both 기준으로 답하면 됩니다" 처럼 답 대신 답하는 방법을 말하기도 한다.
+     */
+    @SuppressWarnings("unchecked")
+    String missingRanking(String answer) {
+        String header = rankHeader;
+        if (header == null) {
+            return null;
+        }
+        String a = answer.toLowerCase(Locale.ROOT);
+        List<Object[]> sections;
+        synchronized (rankSections) {
+            sections = new ArrayList<>(rankSections);
+        }
+        StringBuilder out = new StringBuilder();
+        for (Object[] sec : sections) {
+            for (String k : (List<String>) sec[1]) {
+                boolean named = false;
+                for (String v : BrowsingDigest.nameVariants(k)) {
+                    named |= BrowsingDigest.mentions(a, v);
+                }
+                if (!named) {
+                    out.append((String) sec[0]); // 이 묶음은 다 옮기지 않았다
+                    break;
+                }
+            }
+        }
+        return out.length() == 0 ? null : header + out;
+    }
+
     // ------------------------------------------------------------ 지시문
 
     static final String DEFAULT_PROMPT =
@@ -146,8 +187,11 @@ final class BrowsingAnalysis {
             + "- 사실은 [집계]와 도구 결과에 있는 것만 씁니다. 수치·시각·URL·파일명을 지어내지 않습니다.\n"
             + "- [집계]는 전체 개요일 뿐 개별 행이 빠져 있습니다. 특정 날짜·시간대를 물으면 반드시 "
             + "search_records 에 time_from·time_to 를 주어(artifact 는 any) 조회한 뒤 답합니다. "
-            + "특정 사이트는 host_activity, 검색어·파일명은 search_records 의 keyword 로 확인합니다.\n"
+            + "특정 도메인은 host_activity, 검색어·파일명은 search_records 의 keyword 로 확인합니다.\n"
             + "- [집계]의 기간·건수는 전체에 대한 값입니다. 특정 도메인의 값처럼 옮겨 쓰지 않습니다.\n"
+            + "- 많이 방문한 곳을 물으면 1위 한 곳만 말하지 말고, top_visited 결과의 순위를 1위부터 끝까지 모두 "
+            + "방문 수 · 마지막 방문 시각과 함께 번호 목록으로 나열합니다. 결과에 순위가 두 개(도메인 · 사이트·페이지) 있으면 "
+            + "둘 다 나열합니다. URL 은 줄이지 않고 그대로 옮깁니다.\n"
             + "- 주제로 묻는데(예: 구직, 도박, 가상화폐) 정확한 키워드·사이트를 모르면 semantic_search 로 뜻이 가까운 "
             + "기록을 찾습니다(도구가 있을 때). 그 결과는 후보일 뿐 전부가 아니므로 건수·시각은 search_records·host_activity 로 "
             + "확인하고, 없다고 단정하지 않습니다.\n"
@@ -214,22 +258,28 @@ final class BrowsingAnalysis {
             }
         }
         String[] hours = dayPart(q);
-        for (LocalDate d : dates.subList(0, Math.min(dates.size(), 3))) {
+        // "가장 많이 방문한 사이트는?" — 방문 순위. 날짜 · 사이트 이름은 순위의 조건으로 쓰고 따로 조회하지 않는다.
+        Map<String, Object> rank = rankRequest(q);
+        if (rank != null) {
+            if (!dates.isEmpty()) {
+                rank.put("time_from", dates.get(0) + " " + hours[0]);
+                rank.put("time_to", dates.get(0) + " " + hours[1]);
+            }
+            String site = firstNamedHost(q);
+            if (!site.isEmpty()) {
+                rank.put("host", site);
+            }
+            out.add(new String[]{"top_visited", MiniJson.stringify(rank)});
+        }
+        for (LocalDate d : rank != null ? Collections.<LocalDate>emptyList() : dates.subList(0, Math.min(dates.size(), 3))) {
             out.add(new String[]{"search_records", MiniJson.stringify(MiniJson.obj(
                     "time_from", d + " " + hours[0], "time_to", d + " " + hours[1], "limit", 50))});
         }
 
         // 도메인
-        Set<String> hosts = new LinkedHashSet<>();
-        m = Q_DOMAIN.matcher(q);
-        while (m.find()) {
-            String h = WebRecord.normalizeHost(m.group(1));
-            if (!h.matches(".*\\.(exe|zip|7z|rar|pdf|docx?|xlsx?|pptx?|txt|jpg|png|dll|msi)$")) {
-                hosts.add(h);
-            }
-        }
+        Set<String> hosts = domainsIn(q);
         for (String h : hosts) {
-            if (out.size() >= 4) {
+            if (out.size() >= 4 || rank != null) {
                 break;
             }
             out.add(new String[]{"host_activity", MiniJson.stringify(MiniJson.obj("host", h))});
@@ -237,7 +287,7 @@ final class BrowsingAnalysis {
 
         // 사이트 이름(쿠팡, coupang 등) — 자료에 있는 도메인만
         for (String h : sitesNamedIn(q)) {
-            if (out.size() >= 4) {
+            if (out.size() >= 4 || rank != null) {
                 break;
             }
             if (!hosts.contains(h)) {
@@ -272,6 +322,59 @@ final class BrowsingAnalysis {
             out.add(new String[]{"semantic_search", MiniJson.stringify(MiniJson.obj("query", question.trim()))});
         }
         return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;
+    }
+
+    /** 질문에 적힌 도메인(파일 이름처럼 보이는 것은 뺀다). */
+    private static Set<String> domainsIn(String q) {
+        Set<String> hosts = new LinkedHashSet<>();
+        Matcher m = Q_DOMAIN.matcher(q);
+        while (m.find()) {
+            String h = WebRecord.normalizeHost(m.group(1));
+            if (!h.matches(".*\\.(exe|zip|7z|rar|pdf|docx?|xlsx?|pptx?|txt|jpg|png|dll|msi)$")) {
+                hosts.add(h);
+            }
+        }
+        return hosts;
+    }
+
+    /** 질문에 적힌 도메인, 없으면 이름이 나온 사이트(쿠팡 → coupang.com). 없으면 "". */
+    private String firstNamedHost(String q) {
+        Set<String> d = domainsIn(q);
+        if (!d.isEmpty()) {
+            return d.iterator().next();
+        }
+        List<String> s = sitesNamedIn(q);
+        return s.isEmpty() ? "" : s.get(0);
+    }
+
+    private static final Pattern Q_RANK = Pattern.compile("가장|제일|최다|자주|많이|상위|순위|랭킹|빈도|top|most");
+    /** 방문을 묻는 말. 순위 어휘만으로는 검색어 · 다운로드 순위와 구별이 안 된다. */
+    private static final Pattern Q_VISIT = Pattern.compile(
+            "방문|접속|들어가|들어간|들어갔|갔|간\\s*곳|가\\s*본|본\\s*곳|들른|사이트|도메인|페이지|링크|url|주소|어디|site|domain|page|link");
+    /** 방문 순위가 아닌 다른 순위(검색어 · 다운로드 · 쿠키 · 시간대 …). */
+    private static final Pattern Q_RANK_OTHER = Pattern.compile(
+            "검색어|검색한|다운로드|다운\\s*받|받은|쿠키|북마크|즐겨\\s*찾기|캐시|시간대|요일|몇\\s*시|날짜|언제|프로그램|실행");
+    private static final Pattern Q_UNIT_DOMAIN = Pattern.compile("도메인|domain");
+    private static final Pattern Q_UNIT_PAGE = Pattern.compile("사이트|페이지|링크|url|주소|site|page|link");
+    private static final Pattern Q_TOP_N = Pattern.compile("(?:top|상위)\\s*(\\d{1,2})|(\\d{1,2})\\s*(?:개|곳|위|군데)");
+
+    /**
+     * 방문 순위 질문이면 top_visited 인자(unit · limit), 아니면 null.
+     * "도메인" 만 나오면 domain, "사이트 · 페이지 · 링크 · URL" 만 나오면 page, 둘 다이거나 둘 다 없으면 both.
+     */
+    static Map<String, Object> rankRequest(String q) {
+        if (!Q_RANK.matcher(q).find() || !Q_VISIT.matcher(q).find() || Q_RANK_OTHER.matcher(q).find()) {
+            return null;
+        }
+        boolean domain = Q_UNIT_DOMAIN.matcher(q).find();
+        boolean page = Q_UNIT_PAGE.matcher(q).find();
+        String unit = domain == page ? "both" : domain ? "domain" : "page";
+        int limit = 10;
+        Matcher m = Q_TOP_N.matcher(q);
+        if (m.find()) {
+            limit = Integer.parseInt(m.group(1) != null ? m.group(1) : m.group(2));
+        }
+        return MiniJson.obj("unit", unit, "limit", Math.max(1, Math.min(30, limit)));
     }
 
     /** 그 호스트 기록의 처음 · 마지막 시각 앞뒤 30분(현지 시각 "yyyy-MM-dd HH:mm"). 기록이 없으면 null. */
@@ -407,6 +510,22 @@ final class BrowsingAnalysis {
                         + "from the visit history while present elsewhere.",
                         MiniJson.obj("host", MiniJson.obj("type", "string", "description", "Domain such as example.com.")),
                         MiniJson.arr("host")),
+                tool("top_visited",
+                        "Rank the most visited places from the visit history, with visit counts and first/last visit "
+                        + "time. unit=domain ranks registrable domains (naver.com, subdomains summed), unit=page ranks "
+                        + "sites/pages by full URL (link), unit=both returns both lists. Use domain when the user says "
+                        + "'도메인', page when the user says '사이트', '페이지', '링크' or 'URL', both when unclear.",
+                        MiniJson.obj(
+                                "unit", MiniJson.obj("type", "string", "enum", MiniJson.arr("domain", "page", "both"),
+                                        "description", "Ranking unit. Default both."),
+                                "host", MiniJson.obj("type", "string", "description",
+                                        "Only count visits to this domain and its subdomains, e.g. naver.com."),
+                                "time_from", MiniJson.obj("type", "string", "description",
+                                        "Inclusive start, e.g. 2024-03-01 or 2024-03-01 13:00."),
+                                "time_to", MiniJson.obj("type", "string", "description",
+                                        "Inclusive end, e.g. 2024-03-31 or 2024-03-01 18:00."),
+                                "limit", MiniJson.obj("type", "integer", "description", "Entries per list, 1-30. Default 10.")),
+                        MiniJson.arr()),
                 tool("get_findings",
                         "Return the deterministic anti-forensic rule engine report (cleaner tools, cross-artifact mismatches, "
                         + "long inactivity gaps) with the alternative benign explanation of each finding.",
@@ -452,6 +571,8 @@ final class BrowsingAnalysis {
                 return searchRecords(args);
             case "host_activity":
                 return hostActivity(args);
+            case "top_visited":
+                return topVisited(args);
             case "get_findings":
                 return clip(report() + "\n" + digest.detectionMaterial(), TOOL_RESULT_LIMIT);
             case "semantic_search":
@@ -715,6 +836,98 @@ final class BrowsingAnalysis {
                     + "선택 삭제·시크릿 모드·서드파티 요청(광고·임베드) 등 여러 원인이 가능합니다.\n");
         }
         return clip(o.toString(), TOOL_RESULT_LIMIT);
+    }
+
+    /**
+     * 방문 순위(도메인 · 사이트/페이지(URL) 단위). 보여 준 항목은 rankSections 에 남겨, 답이 순위를 빠뜨리면
+     * {@link #missingRanking} 이 덧붙일 수 있게 한다.
+     */
+    private String topVisited(Map<String, Object> args) {
+        String unit = str(args, "unit").toLowerCase(Locale.ROOT);
+        if (!unit.equals("domain") && !unit.equals("page")) {
+            unit = "both";
+        }
+        String host = WebRecord.normalizeHost(str(args, "host"));
+        String fromArg = str(args, "time_from");
+        String toArg = str(args, "time_to");
+        Long from = parseTime(fromArg, false);
+        Long to = parseTime(toArg, true);
+        if ((!fromArg.isEmpty() && from == null) || (!toArg.isEmpty() && to == null)) {
+            return "Error: time_from / time_to 는 2024-03-01 또는 2024-03-01 13:00 형식으로 주세요.";
+        }
+        int limit = 10;
+        if (args.get("limit") instanceof Number) {
+            limit = ((Number) args.get("limit")).intValue();
+        }
+        limit = Math.max(1, Math.min(30, limit));
+        java.util.function.Predicate<WebRecord> filter = r -> WebRecord.hostMatches(r.host, host)
+                && (from == null && to == null
+                || r.time > 0 && (from == null || r.time >= from) && (to == null || r.time <= to));
+
+        StringBuilder o = new StringBuilder("방문 순위 — 방문 기록(history) 행 수 기준");
+        if (!host.isEmpty()) {
+            o.append(", ").append(host).append(" 와 하위 도메인만");
+        }
+        if (from != null || to != null) {
+            o.append(", 기간 ").append(fromArg.isEmpty() ? "처음" : fromArg).append(" ~ ").append(toArg.isEmpty() ? "끝" : toArg);
+        }
+        o.append('\n');
+        if (!digest.hasHistory) {
+            return o.append("방문 기록이 없습니다.\n").toString();
+        }
+        String header = o.toString();
+        for (boolean byDomain : new boolean[]{true, false}) {
+            if (byDomain ? unit.equals("page") : unit.equals("domain")) {
+                continue;
+            }
+            List<BrowsingDigest.Rank> v = BrowsingDigest.rank(records, byDomain, filter);
+            StringBuilder sec = new StringBuilder(byDomain
+                    ? "\n[도메인 단위 — naver.com 처럼 하위 도메인 합산] 고유 도메인 "
+                    : "\n[사이트·페이지 단위 — URL(링크)별] 고유 URL ").append(v.size()).append("개");
+            List<String> keys = new ArrayList<>();
+            appendRanks(sec, o.length(), v, limit, byDomain, keys);
+            o.append(sec);
+            if (!keys.isEmpty()) {
+                rankSections.add(new Object[]{sec.toString(), keys});
+            }
+        }
+        rankHeader = header;
+        return clip(o.toString(), TOOL_RESULT_LIMIT);
+    }
+
+    /** base: o 앞에 이미 쌓인 결과 길이(결과 한도 계산용). keys 에 보여 준 항목의 키를 넣는다. */
+    private void appendRanks(StringBuilder o, int base, List<BrowsingDigest.Rank> v, int limit, boolean byDomain,
+            List<String> keys) {
+        if (v.isEmpty()) {
+            o.append(" — 해당하는 방문 기록이 없습니다.\n");
+            return;
+        }
+        int n = Math.min(limit, v.size());
+        o.append(", 상위 ").append(n).append("개\n");
+        for (int i = 0; i < n; i++) {
+            BrowsingDigest.Rank e = v.get(i);
+            StringBuilder line = new StringBuilder();
+            line.append(i + 1).append(". ").append(byDomain ? e.key : clip(e.key, 300)).append("  ").append(e.visits).append("회");
+            if (!byDomain && !e.title.isEmpty()) {
+                line.append(" | ").append(clip(e.title, 80));
+            }
+            if (e.first > 0) {
+                line.append(" | 처음 ").append(digest.time(e.first)).append(" · 마지막 ").append(digest.time(e.last));
+            }
+            if (byDomain) {
+                String subs = e.hostBreakdown(3);
+                if (!subs.isEmpty()) {
+                    line.append(" | ").append(subs);
+                }
+            }
+            line.append('\n');
+            if (base + o.length() + line.length() > TOOL_RESULT_LIMIT - 200) {
+                o.append("… 결과가 길어 ").append(i).append("개에서 잘랐습니다.\n");
+                break;
+            }
+            o.append(line);
+            keys.add(e.key.toLowerCase(Locale.ROOT));
+        }
     }
 
     static String clip(String s, int max) {

@@ -90,6 +90,7 @@ final class ChatAgent {
         int mark = messages.size();
         messages.add(MiniJson.obj("role", "user", "content", question));
         client.resetCancel();
+        data.startTurn();
         try {
             prefetch(question, l);
             for (int round = 0; round <= MAX_TOOL_ROUNDS; round++) {
@@ -122,6 +123,13 @@ final class ChatAgent {
                     l.onToken("\n\n(같은 내용이 되풀이되어 생성을 멈췄습니다)");
                 }
                 if (reply.calls.isEmpty() || reply.looped || lastRound) {
+                    String ranking = data.missingRanking(reply.text.toString());
+                    if (ranking != null) {
+                        String add = (reply.text.length() == 0 ? "" : "\n\n")
+                                + "---\n**코드가 집계한 방문 순위**\n\n" + ranking;
+                        reply.text.append(add);
+                        l.onToken(add);
+                    }
                     messages.add(MiniJson.obj("role", "assistant", "content", reply.text.toString()));
                     return Outcome.DONE;
                 }

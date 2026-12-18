@@ -46,7 +46,7 @@ if ($Test) {
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     New-Item -ItemType Directory -Force $out | Out-Null
     $pkg = Join-Path $src 'org\sllm\autopsy'
-    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex') |
+    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex', 'CaseRecord', 'OtherArtifacts', 'Evidence') |
         ForEach-Object { Join-Path $pkg "$_.java" }
     $files += Join-Path $root 'test\org\sllm\autopsy\SelfTest.java'
     & (Find-Jdk 'javac') -encoding UTF-8 --release 17 -nowarn -d $out @files
@@ -88,7 +88,9 @@ $cp = @(
     (Find-Jar 'org-openide-util-lookup'),
     (Find-Jar 'org-openide-util-ui'),
     (Find-Jar 'org-openide-windows'),
-    (Find-Jar 'org-openide-awt')
+    (Find-Jar 'org-openide-awt'),
+    # 컴파일에만 필요(DirectoryTreeTopComponent 의 상위 타입). 실행 때는 core 모듈이 불러 온다.
+    (Find-Jar 'org-openide-explorer')
 ) -join ';'
 
 # ---- 의존 모듈의 실제 버전을 manifest 에 쓴다(설치본보다 높게 쓰면 로딩이 안 된다)
@@ -216,13 +218,44 @@ Write-Host "완료: $nbmPath"
 # ---- 설치: .nbm 의 netbeans/ 아래를 사용자 폴더에 푼다(Tools > Plugins 로 설치한 것과 같다)
 if ($Install) {
     $z = [IO.Compression.ZipFile]::OpenRead($nbmPath)
+    $put = @()
     try {
         foreach ($e in $z.Entries) {
             if (-not $e.FullName.StartsWith('netbeans/') -or -not $e.Name) { continue }
-            $dst = Join-Path $UserDir ($e.FullName.Substring('netbeans/'.Length))
+            $rel = $e.FullName.Substring('netbeans/'.Length)
+            $dst = Join-Path $UserDir $rel
             New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
             [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)
+            $put += $rel
         }
     } finally { $z.Dispose() }
+
+    # Tools > Plugins 로 설치할 때처럼 update_tracking 에 설치한 파일과 CRC 를 적는다.
+    # 이전 설치의 기록이 남아 있으면 Autopsy 가 파일을 '바뀐 것' 으로 본다.
+    if (-not ('SllmCrc32' -as [type])) {
+        Add-Type -TypeDefinition @'
+public static class SllmCrc32 {
+    public static uint Of(byte[] d) {
+        uint c = 0xFFFFFFFF;
+        foreach (byte b in d) {
+            c ^= b;
+            for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (uint)(-(int)(c & 1)));
+        }
+        return ~c;
+    }
+}
+'@
+    }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $lines = @('<?xml version="1.0" encoding="UTF-8" standalone="no"?>', "<module codename=`"$cnb`">",
+        "    <module_version install_time=`"$now`" last=`"true`" origin=`"org-sllm-autopsy.nbm`" specification_version=`"$Version`">")
+    foreach ($rel in $put) {
+        $crc = [SllmCrc32]::Of([IO.File]::ReadAllBytes((Join-Path $UserDir $rel)))
+        $lines += "        <file crc=`"$crc`" name=`"$rel`"/>"
+    }
+    $lines += '    </module_version>', '</module>'
+    $track = Join-Path $UserDir 'update_tracking\org-sllm-autopsy.xml'
+    New-Item -ItemType Directory -Force (Split-Path $track) | Out-Null
+    [IO.File]::WriteAllText($track, ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
     Write-Host "설치: $UserDir  → Autopsy 를 켜고 케이스를 연 뒤 Tools > sLLM 브라우저 분석"
 }

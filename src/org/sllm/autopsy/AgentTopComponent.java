@@ -42,6 +42,8 @@ import org.openide.windows.WindowManager;
 import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.TimeZoneUtils;
+import org.sleuthkit.autopsy.directorytree.DirectoryTreeTopComponent;
+import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.Content;
 import org.sleuthkit.datamodel.TskCoreException;
 
@@ -83,7 +85,7 @@ public final class AgentTopComponent extends TopComponent {
     private Runnable statusRunnable;
     private String readyDetail = "";
     private volatile String semanticNote = "";
-    /** 의미 색인은 한 번에 하나씩(임베딩 서버를 같이 쓴다). */
+    /** RAG 색인은 한 번에 하나씩(임베딩 서버를 같이 쓴다). */
     private static final ExecutorService SEMANTIC = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "sllm-semantic");
         t.setDaemon(true);
@@ -97,6 +99,8 @@ public final class AgentTopComponent extends TopComponent {
     private final Map<Long, BrowsingAnalysis> analyses = new HashMap<>(); // 데이터 소스별(전체=-1)
     private boolean inReasoning;
     private boolean gotAnswer;
+    /** 이번 질문에 받은 답변 글(근거 아티팩트를 고를 때 쓴다). */
+    private final StringBuilder answerText = new StringBuilder();
 
     private final PropertyChangeListener caseListener = evt -> {
         if (evt.getNewValue() == null) { // 케이스 닫힘
@@ -228,6 +232,7 @@ public final class AgentTopComponent extends TopComponent {
         add(north, BorderLayout.NORTH);
 
         add(new JScrollPane(transcript.component()), BorderLayout.CENTER);
+        transcript.onArtifact(this::openArtifact);
 
         quickPanel.add(new JLabel("예시:"));
         for (String q : QUICK) {
@@ -283,6 +288,9 @@ public final class AgentTopComponent extends TopComponent {
         newChatButton.addActionListener(e -> {
             if (agent != null && state == State.READY) {
                 agent.reset();
+                if (analysis != null) {
+                    analysis.resetEvidence();
+                }
                 transcript.block(Transcript.Kind.SYSTEM, "── 새 대화 ──");
             }
         });
@@ -447,15 +455,16 @@ public final class AgentTopComponent extends TopComponent {
         }.execute();
     }
 
-    /** 케이스에서 웹 아티팩트를 읽어 분석한다. 기록이 없으면 null. 백그라운드 스레드용. */
+    /** 케이스에서 웹 아티팩트와 그 밖의 아티팩트를 읽어 분석한다. 둘 다 없으면 null. 백그라운드 스레드용. */
     private static BrowsingAnalysis readCase(Case c, long dsKey, Consumer<String> progress) throws TskCoreException {
-        List<WebRecord> records = new BlackboardLoader(c, dsKey < 0 ? null : dsKey)
-                .load(progress, SllmSettings.maxRowsPerType());
-        if (records.isEmpty()) {
+        Long ds = dsKey < 0 ? null : dsKey;
+        List<WebRecord> records = new BlackboardLoader(c, ds).load(progress, SllmSettings.maxRowsPerType());
+        List<CaseRecord> others = new ArtifactLoader(c, ds).load(progress, SllmSettings.maxRowsPerType());
+        if (records.isEmpty() && others.isEmpty()) {
             return null;
         }
         progress.accept("집계 · 룰 탐지 중…");
-        return new BrowsingAnalysis(records, TimeZoneUtils.getTimeZone().toZoneId());
+        return new BrowsingAnalysis(records, others, TimeZoneUtils.getTimeZone().toZoneId());
     }
 
     /** 모델 목록을 채운다. 코드가 채우는 동안에는 선택 이벤트를 무시한다. */
@@ -481,7 +490,7 @@ public final class AgentTopComponent extends TopComponent {
 
         if (p.data == null) {
             setState(State.PROBLEM);
-            status(RED, "이 데이터 소스에 웹 기록이 없습니다. Recent Activity 인제스트를 돌린 뒤 다시 읽으세요.",
+            status(RED, "이 데이터 소스에 아티팩트가 없습니다. Recent Activity 등 인제스트를 돌린 뒤 다시 읽으세요.",
                     "다시 읽기", () -> {
                         analyses.remove(dsKey);
                         prepare();
@@ -534,14 +543,14 @@ public final class AgentTopComponent extends TopComponent {
     }
 
     /**
-     * 의미 검색 색인을 뒤에서 만든다(이 PC 실행일 때만). 임베딩 모델을 받고 → 임베딩 서버를 GPU 로 띄워 색인하고 →
+     * RAG 색인을 뒤에서 만든다(이 PC 실행일 때만). 임베딩 모델을 받고 → 임베딩 서버를 GPU 로 띄워 색인하고 →
      * 대화 모델에 GPU 메모리를 돌려주도록 CPU 로 다시 띄운다(질문 하나는 CPU 로도 금방). 실패해도 다른 기능은 그대로.
      */
     private void startSemantic(BrowsingAnalysis a) {
         if (!SllmSettings.isLocal() || !SllmSettings.semanticSearch() || a.semantic != null) {
             return;
         }
-        SemanticIndex idx = new SemanticIndex(a.records);
+        SemanticIndex idx = new SemanticIndex(a.records, a.others.records);
         if (idx.size() == 0) {
             return;
         }
@@ -558,15 +567,15 @@ public final class AgentTopComponent extends TopComponent {
             }
         });
         a.semantic = idx;
-        String modelDir = SllmSettings.modelDir();
-        semanticProgress("의미 검색 준비 중");
+        List<String> ragDirs = SllmSettings.ragModelDirs();
+        semanticProgress("RAG 준비 중");
         SEMANTIC.submit(() -> {
             try {
                 if (idx.cancelled()) {
                     detach(a, idx);
                     return;
                 }
-                File model = EngineInstaller.embeddingModel(modelDir, this::semanticProgress);
+                File model = EngineInstaller.embeddingModel(ragDirs, this::semanticProgress);
                 ServerLauncher e = ServerLauncher.EMBED;
                 e.start(model, this::semanticProgress, false);
                 idx.build(new LlmClient("http://127.0.0.1:" + e.port(), "")::embed, cache, model.getName(),
@@ -576,7 +585,7 @@ public final class AgentTopComponent extends TopComponent {
                     return;
                 }
                 e.start(model, x -> { }, true);
-                semanticProgress("의미 검색 켜짐 (" + idx.size() + "종)");
+                semanticProgress("RAG 켜짐 (" + idx.size() + "종)");
             } catch (Exception ex) {
                 detach(a, idx);
                 if (idx.cancelled()) {
@@ -587,7 +596,7 @@ public final class AgentTopComponent extends TopComponent {
                 SwingUtilities.invokeLater(() -> {
                     if (isOpened()) {
                         transcript.block(Transcript.Kind.SYSTEM,
-                                "의미 검색을 켜지 못했습니다(다른 기능은 그대로 됩니다): " + msg);
+                                "RAG를 켜지 못했습니다(다른 기능은 그대로 됩니다): " + msg);
                     }
                 });
                 semanticProgress("");
@@ -645,6 +654,9 @@ public final class AgentTopComponent extends TopComponent {
         transcript.user(q);
         inReasoning = false;
         gotAnswer = false;
+        answerText.setLength(0);
+        final BrowsingAnalysis data = analysis;
+        final int shownBefore = data == null ? 0 : data.shownCount();
         setState(State.GENERATING);
         status(AMBER, "답변 만드는 중…", null, null);
         final boolean useThinking = thinking.isSelected();
@@ -674,6 +686,7 @@ public final class AgentTopComponent extends TopComponent {
                     if (!t.trim().isEmpty()) {
                         gotAnswer = true;
                     }
+                    answerText.append(t);
                     transcript.answerToken(t);
                 });
             }
@@ -716,6 +729,17 @@ public final class AgentTopComponent extends TopComponent {
                         transcript.block(Transcript.Kind.SYSTEM, "(중지했습니다)");
                     } else if (!gotAnswer) {
                         transcript.block(Transcript.Kind.SYSTEM, "(모델이 빈 답을 냈습니다. 질문을 바꾸거나 다른 모델로 물어보세요)");
+                    } else if (data != null) {
+                        List<Evidence.Item> ev = data.evidence(answerText.toString());
+                        if (!ev.isEmpty()) {
+                            transcript.evidence(ev);
+                        } else if (data.shownCount() == shownBefore) {
+                            transcript.block(Transcript.Kind.REASONING, "근거 아티팩트 없음 — 기록을 조회하지 않고 미리 계산한 "
+                                    + "집계(전체 통계)로 답했습니다. 개별 기록을 보려면 사이트 · 날짜 · 검색어를 넣어 물어보세요.");
+                        } else {
+                            transcript.block(Transcript.Kind.REASONING, "근거 아티팩트 없음 — 답에 조회한 기록의 시각이나 "
+                                    + "값(검색어 · 파일 이름 · 프로그램 이름 등)이 나오지 않았습니다.");
+                        }
                     }
                 } catch (Exception ex) {
                     Throwable t = ex.getCause() == null ? ex : ex.getCause();
@@ -728,6 +752,34 @@ public final class AgentTopComponent extends TopComponent {
                     }
                 }
                 showReady(String.format("마지막 답변 %.1f초", (System.currentTimeMillis() - started) / 1000.0));
+            }
+        }.execute();
+    }
+
+    /** 근거 아티팩트를 Autopsy 트리에서 연다(결과 목록에서 그 행이 선택된다). */
+    private void openArtifact(long artifactId) {
+        new SwingWorker<BlackboardArtifact, Void>() {
+            @Override
+            protected BlackboardArtifact doInBackground() throws Exception {
+                return Case.getCurrentCaseThrows().getSleuthkitCase().getArtifactByArtifactId(artifactId);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    BlackboardArtifact art = get();
+                    if (art == null) {
+                        transcript.block(Transcript.Kind.ERROR, "그 아티팩트를 케이스에서 찾지 못했습니다(ID " + artifactId + ").");
+                        return;
+                    }
+                    DirectoryTreeTopComponent tree = DirectoryTreeTopComponent.findInstance();
+                    tree.viewArtifact(art);
+                    tree.requestActive();
+                } catch (Exception ex) {
+                    Throwable t = ex.getCause() == null ? ex : ex.getCause();
+                    LOG.log(Level.WARNING, "sLLM: open artifact failed", t);
+                    transcript.block(Transcript.Kind.ERROR, "Autopsy 에서 열지 못했습니다: " + t.getMessage());
+                }
             }
         }.execute();
     }
@@ -753,8 +805,20 @@ public final class AgentTopComponent extends TopComponent {
             case "get_findings":
                 return "안티포렌식 룰 탐지 결과 확인";
             case "semantic_search":
-                return "의미 검색 · " + m.getOrDefault("query", "")
+                return "RAG 검색 · " + m.getOrDefault("query", "")
                         + (m.get("artifact") != null && !"any".equals(m.get("artifact")) ? " · 종류 " + m.get("artifact") : "");
+            case "search_artifacts": {
+                StringBuilder b = new StringBuilder("아티팩트 검색");
+                appendArg(b, m, "type", "종류");
+                appendArg(b, m, "keyword", "키워드");
+                if (m.get("time_from") != null || m.get("time_to") != null) {
+                    b.append(" · 기간 ").append(m.getOrDefault("time_from", "처음")).append(" ~ ")
+                            .append(m.getOrDefault("time_to", "끝"));
+                }
+                return b.toString();
+            }
+            case "timeline":
+                return "타임라인 · " + m.getOrDefault("time_from", "") + " ~ " + m.getOrDefault("time_to", "");
             default:
                 return name + " " + m;
         }

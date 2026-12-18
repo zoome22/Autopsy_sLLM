@@ -21,13 +21,13 @@ import java.util.PriorityQueue;
 import java.util.function.Consumer;
 
 /**
- * 의미 검색용 색인. 방문 · 검색어 · 다운로드 · 북마크 기록을 짧은 글(문서)로 바꿔 임베딩하고,
- * 질문과 뜻이 가까운 문서를 찾는다. 쿠키 · 캐시는 이름이 뜻을 담지 않아 뺀다.
+ * RAG용 색인. 방문 · 검색어 · 다운로드 · 북마크 기록과 브라우저 밖 아티팩트(실행 · USB · 최근 문서 등)를
+ * 짧은 글(문서)로 바꿔 임베딩하고, 질문과 뜻이 가까운 문서를 찾는다. 쿠키 · 캐시는 이름이 뜻을 담지 않아 뺀다.
  * <p>
  * 같은 글은 한 번만 임베딩하고(여러 기록이 한 문서를 공유), 벡터는 int8 로 줄여 메모리를 아낀다.
  * 벡터는 케이스 폴더의 캐시 파일에 남겨 다음에 열 때 다시 계산하지 않는다.
  * <p>
- * 의미 검색은 '비슷한 것 상위 몇 개' 라서 빠짐이 있을 수 있다. 건수 · 시각은 결정론적 도구로 확인한다.
+ * RAG는 '비슷한 것 상위 몇 개' 라서 빠짐이 있을 수 있다. 건수 · 시각은 결정론적 도구로 확인한다.
  */
 final class SemanticIndex {
 
@@ -48,7 +48,10 @@ final class SemanticIndex {
 
     /** Qwen3-Embedding 은 질문 쪽에만 지시문을 붙인다. */
     static final String QUERY_PREFIX =
-            "Instruct: Given a question about a person's web browsing, retrieve matching browsing records\nQuery: ";
+            "Instruct: Given a question about a person's activity on a computer (web browsing, programs, files, "
+            + "devices, messages), retrieve matching records\nQuery: ";
+    /** 브라우저 밖 아티팩트는 종류마다 이만큼의 서로 다른 글까지만 색인한다(키워드 적중 수만 건 등으로 색인이 길어지지 않게). */
+    static final int OTHER_DOCS_PER_TYPE = 3000;
     private static final int BATCH = 512;
     private static final int MAX_DOC = 200;
     private static final float MIN_SCORE = 0.3f;
@@ -56,7 +59,8 @@ final class SemanticIndex {
     private static final String MAGIC = "SLLM-EMB-1";
 
     private final List<String> docs = new ArrayList<>();
-    private final List<WebRecord.Kind> kinds = new ArrayList<>();
+    private final List<String> kinds = new ArrayList<>(); // history · search · … · other
+    private final int webCount;
     private final List<int[]> rows = new ArrayList<>();
     private byte[][] vec;
     private float[] scale;
@@ -65,16 +69,41 @@ final class SemanticIndex {
     private volatile boolean cancelled;
     private volatile Embedder embedder;
 
-    /** records 의 순서(색인 번호)를 그대로 쓴다. */
     SemanticIndex(List<WebRecord> records) {
+        this(records, Collections.emptyList());
+    }
+
+    /**
+     * 행 번호는 records 의 순서를 그대로 쓰고, others 의 j 번째 행은 records.size() + j 번이다.
+     */
+    SemanticIndex(List<WebRecord> records, List<CaseRecord> others) {
+        this.webCount = records.size();
         Map<String, List<Integer>> byDoc = new LinkedHashMap<>();
-        Map<String, WebRecord.Kind> kindOf = new HashMap<>();
+        Map<String, String> kindOf = new HashMap<>();
         for (int i = 0; i < records.size(); i++) {
             String d = docText(records.get(i));
             if (d != null) {
                 byDoc.computeIfAbsent(d, k -> new ArrayList<>()).add(i);
-                kindOf.putIfAbsent(d, records.get(i).kind);
+                kindOf.putIfAbsent(d, records.get(i).kind.key);
             }
+        }
+        Map<String, Integer> perType = new HashMap<>();
+        for (int j = 0; j < others.size(); j++) {
+            CaseRecord r = others.get(j);
+            String d = OtherArtifacts.docText(r);
+            if (d == null) {
+                continue;
+            }
+            List<Integer> l = byDoc.get(d);
+            if (l == null) {
+                if (perType.merge(r.type, 1, Integer::sum) > OTHER_DOCS_PER_TYPE) {
+                    continue;
+                }
+                l = new ArrayList<>();
+                byDoc.put(d, l);
+                kindOf.put(d, "other");
+            }
+            l.add(webCount + j);
         }
         byDoc.forEach((d, l) -> {
             docs.add(d);
@@ -136,8 +165,18 @@ final class SemanticIndex {
         return docs.get(i);
     }
 
-    WebRecord.Kind kind(int i) {
+    String kind(int i) {
         return kinds.get(i);
+    }
+
+    /** 행 번호가 브라우저 밖 아티팩트면 true. */
+    boolean isOther(int row) {
+        return row >= webCount;
+    }
+
+    /** 브라우저 밖 아티팩트 행 번호 → others 의 번호. */
+    int otherIndex(int row) {
+        return row - webCount;
     }
 
     /** 그 문서를 공유하는 기록들의 번호(records 기준, 시각순). */
@@ -206,7 +245,7 @@ final class SemanticIndex {
                     added = true;
                 }
                 done += part.size();
-                progress.accept("의미 색인 " + progressText());
+                progress.accept("RAG 색인 " + progressText());
             }
         } finally {
             if (added && cache != null) {
@@ -222,15 +261,15 @@ final class SemanticIndex {
         ready = true;
     }
 
-    /** 질문과 뜻이 가까운 문서. kind 가 null 이면 모든 종류. 1등과 차이가 큰 것은 뺀다. */
-    List<Hit> search(String query, WebRecord.Kind kind, int k) throws IOException {
+    /** 질문과 뜻이 가까운 문서. kind(history · … · other)가 null 이면 모든 종류. 1등과 차이가 큰 것은 뺀다. */
+    List<Hit> search(String query, String kind, int k) throws IOException {
         if (!ready) {
             return Collections.emptyList();
         }
         float[] q = normalize(embedder.embed(List.of(QUERY_PREFIX + query))[0]);
         PriorityQueue<Hit> top = new PriorityQueue<>((a, b) -> Float.compare(a.score, b.score));
         for (int i = 0; i < vec.length; i++) {
-            if (kind != null && kinds.get(i) != kind) {
+            if (kind != null && !kinds.get(i).equals(kind)) {
                 continue;
             }
             byte[] d = vec[i];

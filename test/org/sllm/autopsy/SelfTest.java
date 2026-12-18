@@ -57,11 +57,36 @@ public final class SelfTest {
         check("새 드라이버 CUDA UMD 13.3 → 13", EngineInstaller.cudaMajor("| NVIDIA-SMI 610.88  KMD Version: 610.88  CUDA UMD Version: 13.3 |") == 13);
         check("nvidia-smi 없음 → 0", EngineInstaller.cudaMajor("'nvidia-smi' is not recognized") == 0);
 
+        // 이미 있는 엔진은 받지 않는다: 후보 중 llama-server.exe 가 있는 첫 폴더
+        java.io.File noEngine = java.nio.file.Files.createTempDirectory("sllm-a").toFile();
+        java.io.File withEngine = java.nio.file.Files.createTempDirectory("sllm-b").toFile();
+        new java.io.File(withEngine, EngineInstaller.SERVER_EXE).createNewFile();
+        check("엔진 찾기: 없는 폴더 · 빈 값은 건너뛰고 있는 폴더", withEngine.equals(
+                EngineInstaller.findExisting(null, "", noEngine.getPath(), withEngine.getPath())));
+        check("엔진 찾기: 아무 데도 없으면 null(→ 받는다)", EngineInstaller.findExisting(noEngine.getPath(), "") == null);
+        new java.io.File(withEngine, EngineInstaller.SERVER_EXE).delete();
+
+        // RAG 모델도 있으면 받지 않는다: 정해진 이름 우선, 없으면 다른 양자화의 Qwen3-Embedding
+        java.io.File other = new java.io.File(withEngine, "Qwen3-Embedding-0.6B-f16.gguf");
+        other.createNewFile();
+        check("RAG 모델 찾기: 다른 양자화도 씀", other.equals(
+                EngineInstaller.findEmbeddingModel("", noEngine.getPath(), withEngine.getPath())));
+        java.io.File exact = new java.io.File(noEngine, EngineInstaller.EMBED_MODEL);
+        exact.createNewFile();
+        check("RAG 모델 찾기: 앞 폴더의 정해진 이름이 먼저", exact.equals(
+                EngineInstaller.findEmbeddingModel(noEngine.getPath(), withEngine.getPath())));
+        exact.delete();
+        other.delete();
+        check("RAG 모델 찾기: 없으면 null(→ 받는다)", EngineInstaller.findEmbeddingModel(noEngine.getPath(), null) == null);
+        withEngine.delete();
+        noEngine.delete();
+
         // JSON
         Object back = MiniJson.parse(MiniJson.stringify(MiniJson.obj("a", "한글 \"따옴표\"\n", "n", 3, "b", true)));
         check("MiniJson 왕복", back instanceof Map && "한글 \"따옴표\"\n".equals(((Map<?, ?>) back).get("a")));
 
         semantic(a);
+        others();
 
         if (args.length > 0 && !args[0].isEmpty()) {
             live(a, args[0]);
@@ -155,7 +180,7 @@ public final class SelfTest {
         java.io.File cache = java.io.File.createTempFile("sllm-sem", ".bin");
         cache.delete();
         idx.build(SelfTest::fakeEmbed, cache, "fake", m -> { });
-        List<SemanticIndex.Hit> hits = idx.search("ccleaner", null, 5);
+        List<SemanticIndex.Hit> hits = idx.search("ccleaner", (String) null, 5);
         check("의미 검색 1등이 ccleaner 기록", !hits.isEmpty() && idx.doc(hits.get(0).doc).contains("ccleaner"));
         check("같은 제목 · 도메인은 한 문서(naver 11일치 방문 → 1종)",
                 countDocs(idx, "naver.com") == 1 && idx.rows(firstDoc(idx, "naver.com")).length > 1);
@@ -177,6 +202,97 @@ public final class SelfTest {
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("'정리해줘' 는 의미 검색 안 함", a.prefetch("검색어를 정리해줘").isEmpty());
         a.semantic = null;
+    }
+
+    /** 브라우저 밖 아티팩트: 개요 · 종류 찾기 · 검색 · 타임라인 · 룰 · 선조회 · 의미 검색. */
+    private static void others() throws Exception {
+        check("기타 아티팩트가 없으면 새 도구도 없음", !new BrowsingAnalysis(sample(), KST).toolDefinitions().toString()
+                .contains("search_artifacts"));
+
+        BrowsingAnalysis a = new BrowsingAnalysis(sample(), otherSample(), KST);
+        check("인벤토리에 기타 종류", a.inventory().contains("기타 3종 5건"));
+        String sys = a.systemPrompt(null);
+        check("지시문에 종류별 개요", sys.contains("[기타 아티팩트]") && sys.contains("(prog_run) 3건")
+                && !sys.contains("{others}"));
+        check("직접 만든 지시문에도 개요가 붙음", a.systemPrompt("나만의 지시문 {digest}").contains("device_attached"));
+        check("도구 목록에 search_artifacts · timeline", a.toolDefinitions().toString().contains("search_artifacts")
+                && a.toolDefinitions().toString().contains("name=timeline"));
+
+        String usb = a.runTool("search_artifacts", "{\"type\":\"device_attached\"}");
+        check("search_artifacts 종류로 찾기(USB)", usb.contains("일치 1건") && usb.contains("SanDisk"));
+        String run = a.runTool("search_artifacts", "{\"type\":\"Run Programs\",\"keyword\":\"ccleaner\"}");
+        check("표시 이름 + 키워드", run.contains("일치 2건") && run.contains("CCLEANER64.EXE"));
+        check("모르는 종류면 있는 종류를 알려 줌",
+                a.runTool("search_artifacts", "{\"type\":\"zzz\"}").contains("prog_run"));
+
+        String tl = a.runTool("timeline", "{\"time_from\":\"2024-03-11 23:00\",\"time_to\":\"2024-03-11 23:59\"}");
+        check("timeline 이 웹과 실행 기록을 함께 시각순으로",
+                tl.contains("ccsetup624.exe") && tl.contains("CCLEANER64.EXE")
+                && tl.indexOf("ccsetup624.exe") < tl.indexOf("CCLEANER64.EXE"));
+        check("timeline 은 쿠키를 뺌", !a.runTool("timeline",
+                "{\"time_from\":\"2024-03-11 22:24\",\"time_to\":\"2024-03-11 22:26\"}").contains("sid"));
+        check("timeline 에 시간 없으면 오류", a.runTool("timeline", "{}").startsWith("Error"));
+        check("SYS-001 안티포렌식 도구 실행", a.report().contains("SYS-001") && a.report().contains("CCLEANER64"));
+
+        check("USB 질문 → USB 종류 선조회", hasCall(a.prefetch("USB 꽂은 적 있어?"), "search_artifacts", "device_attached"));
+        check("'CCleaner 실행' → 실행 기록 + 키워드", hasCall(a.prefetch("CCleaner 실행한 적 있어?"), "search_artifacts", "ccleaner"));
+        check("기타 아티팩트가 있으면 날짜 질문은 timeline",
+                hasCall(a.prefetch("3월 11일 밤에 뭐 했어?"), "timeline", "2024-03-11 18:00"));
+
+        // 근거 아티팩트: 도구가 보여 준 행 중 답변에 시각 + 값이 함께 나온 것
+        List<Evidence.Item> ev = a.evidence("2024-03-11 21:00 에 SanDisk Cruzer 가 연결되었고, 23:45 에 CCLEANER64.EXE 를 실행했습니다.");
+        check("근거: USB · 실행 기록 ID", ev.stream().anyMatch(e -> e.artifactId == 104)
+                && ev.stream().anyMatch(e -> e.artifactId == 101));
+        check("근거: 언급 안 한 실행(23:50)은 빠짐", ev.stream().noneMatch(e -> e.artifactId == 102));
+        check("근거: 시각만 같고 값이 다르면 빠짐", a.evidence("23:45 에 메모장을 열었습니다").isEmpty());
+        a.runTool("search_records", "{\"host\":\"naver.com\"}");
+        List<Evidence.Item> nav = a.evidence("3월 5일 09:30 에 NAVER 에 접속했습니다.");
+        check("근거: 날짜가 나오면 그 날 행만(매일 09:30 naver 중 1건)", nav.size() == 1);
+        check("근거: 웹 기록도 ID 가 붙음", !nav.isEmpty() && nav.get(0).label.equals("Web History"));
+        a.resetEvidence();
+        check("새 대화면 근거 후보를 비움", a.evidence("3월 5일 09:30 에 NAVER").isEmpty());
+
+        // 시각 없이도: 검색어 · 파일 이름처럼 그 행만의 값이면 근거(host_activity 처럼 시각을 안 주는 도구 결과)
+        a.runTool("host_activity", "{\"host\":\"google.com\"}");
+        List<Evidence.Item> terms = a.evidence("'ccleaner 사용법' 과 'mega 업로드 방법' 을 검색한 기록이 있습니다.");
+        check("근거: 시각 없이 검색어로", terms.stream().filter(e -> e.label.equals("Web Search")).count() == 2);
+        check("근거: 도메인만으로는 근거 아님", a.evidence("google.com 을 가장 많이 썼습니다.").isEmpty());
+        check("근거: 조회 수 기록", a.shownCount() > 0);
+        a.resetEvidence();
+
+        BrowsingAnalysis onlyOther = new BrowsingAnalysis(new ArrayList<>(), otherSample(), KST);
+        check("웹 기록 없이 기타 아티팩트만 있어도 동작", onlyOther.systemPrompt(null).contains("(prog_run)")
+                && onlyOther.runTool("search_artifacts", "{}").contains("일치 5건"));
+
+        SemanticIndex idx = new SemanticIndex(a.records, a.others.records);
+        idx.build(SelfTest::fakeEmbed, null, "fake", m -> { });
+        a.semantic = idx;
+        String sem = a.runTool("semantic_search", "{\"query\":\"sandisk usb\",\"artifact\":\"other\"}");
+        check("의미 검색이 기타 아티팩트도 찾음", sem.contains("SanDisk") && sem.contains("device_attached"));
+        check("의미 검색 종류 목록에 other", a.toolDefinitions().toString().contains("other"));
+        a.semantic = null;
+    }
+
+    private static List<CaseRecord> otherSample() {
+        List<CaseRecord> r = new ArrayList<>();
+        r.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 23, 45), "Program Name", "CCLEANER64.EXE",
+                "C:/Windows/Prefetch/CCLEANER64.EXE-1A2B.pf", 101));
+        r.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 23, 50), "Program Name", "CCLEANER64.EXE",
+                "C:/Windows/Prefetch/CCLEANER64.EXE-1A2B.pf", 102));
+        r.add(other("TSK_PROG_RUN", "Run Programs", at(3, 5, 10, 0), "Program Name", "NOTEPAD.EXE",
+                "C:/Windows/Prefetch/NOTEPAD.EXE-9F.pf", 103));
+        r.add(other("TSK_DEVICE_ATTACHED", "USB Device Attached", at(3, 11, 21, 0), "Device Make", "SanDisk Cruzer",
+                "C:/Windows/System32/config/SYSTEM", 104));
+        r.add(other("TSK_INSTALLED_PROG", "Installed Programs", at(3, 11, 23, 44), "Program Name", "CCleaner 6.24",
+                "C:/Windows/System32/config/SOFTWARE", 105));
+        return r;
+    }
+
+    private static CaseRecord other(String type, String label, long time, String field, String value, String source,
+            long id) {
+        Map<String, String> f = new java.util.LinkedHashMap<>();
+        f.put(field, value);
+        return new CaseRecord(type, label, time, "Date/Time", f, new java.util.LinkedHashMap<>(), source, id);
     }
 
     private static float[][] fakeEmbed(List<String> texts) {

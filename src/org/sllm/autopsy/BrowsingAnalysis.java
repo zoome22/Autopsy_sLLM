@@ -121,7 +121,7 @@ final class BrowsingAnalysis {
                 continue;
             }
             if (BrowsingDigest.containsAf(r.url + " " + r.text)) {
-                ev.add(digest.time(r.time) + " [" + r.kind.key + "] " + clip(r.text.isEmpty() ? r.url : r.text, 100));
+                ev.add(digest.time(r.time) + " [" + r.kind.label + "] " + clip(r.text.isEmpty() ? r.url : r.text, 100));
                 if (ev.size() >= 8) {
                     break;
                 }
@@ -153,7 +153,7 @@ final class BrowsingAnalysis {
         Map<WebRecord.Kind, Integer> n = new EnumMap<>(WebRecord.Kind.class);
         records.forEach(r -> n.merge(r.kind, 1, Integer::sum));
         StringBuilder b = new StringBuilder();
-        n.forEach((k, v) -> b.append(b.length() == 0 ? "" : " · ").append(k.key).append(' ').append(v).append("건"));
+        n.forEach((k, v) -> b.append(b.length() == 0 ? "" : " · ").append(k.label).append(' ').append(v).append("건"));
         if (!others.isEmpty()) {
             b.append(b.length() == 0 ? "" : " · ").append(others.inventory());
         }
@@ -860,20 +860,8 @@ final class BrowsingAnalysis {
         }
         StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
         if (hits.isEmpty()) {
-            o.append(". 조건: artifact=").append(artifact);
-            if (!keyword.isEmpty()) {
-                o.append(", keyword=").append(keyword);
-            }
-            if (!host.isEmpty()) {
-                o.append(", host=").append(host);
-            }
-            if (!fromArg.isEmpty()) {
-                o.append(", from=").append(fromArg);
-            }
-            if (!toArg.isEmpty()) {
-                o.append(", to=").append(toArg);
-            }
-            return o.append('\n').toString();
+            return o.append(". 조건: ").append(conditions(artifactLabel(artifact), keyword, host, fromArg, toArg))
+                    .append('\n').toString();
         }
         int shown = Math.min(hits.size(), limit);
         o.append(" (").append(desc ? "최신순" : "시각순").append(' ').append(shown).append("건 표시)\n");
@@ -891,7 +879,7 @@ final class BrowsingAnalysis {
     private String formatRecord(int n, WebRecord r) {
         show(r);
         StringBuilder o = new StringBuilder();
-        o.append(n).append(". [").append(r.kind.key).append("] ").append(r.time > 0 ? digest.time(r.time) : "(시각 없음)");
+        o.append(n).append(". [").append(r.kind.label).append("] ").append(r.time > 0 ? digest.time(r.time) : "(시각 없음)");
         if (!r.browser.isEmpty()) {
             o.append(" | ").append(r.browser);
         }
@@ -967,7 +955,7 @@ final class BrowsingAnalysis {
             }
             StringBuilder line = new StringBuilder();
             line.append(++n).append(". (").append(String.format(Locale.ROOT, "%.2f", h.score)).append(") [")
-                    .append(r.kind.key).append("] ").append(rs.length).append("건");
+                    .append(r.kind.label).append("] ").append(rs.length).append("건");
             if (first > 0) {
                 line.append(' ').append(digest.time(first));
                 if (last != first) {
@@ -1010,7 +998,7 @@ final class BrowsingAnalysis {
         }
         StringBuilder line = new StringBuilder();
         line.append(n).append(". (").append(String.format(Locale.ROOT, "%.2f", h.score)).append(") [")
-                .append(r.label).append(" · ").append(r.shortType()).append("] ").append(rs.length).append("건");
+                .append(r.label).append("] ").append(rs.length).append("건");
         if (first > 0) {
             line.append(' ').append(digest.time(first));
             if (last != first) {
@@ -1023,6 +1011,51 @@ final class BrowsingAnalysis {
             line.append(" | 원본 ").append(clip(r.sourceName(), 80));
         }
         return line.append('\n').toString();
+    }
+
+    /**
+     * 도구 인자의 종류 이름(history · prog_run · "Run Programs" 등)을 Autopsy 트리에 보이는 이름으로.
+     * 비었거나 any 면 "전체", 케이스에 없는 이름이면 받은 그대로.
+     */
+    String artifactLabel(String arg) {
+        String a = arg == null ? "" : arg.trim();
+        String lower = a.toLowerCase(Locale.ROOT);
+        if (lower.isEmpty() || lower.equals("any") || lower.equals("all")) {
+            return "전체";
+        }
+        if (lower.equals("other")) {
+            return "브라우저 밖 아티팩트";
+        }
+        WebRecord.Kind k = WebRecord.Kind.fromKey(lower);
+        if (k != null) {
+            return k.label;
+        }
+        Set<String> types = others.typesFor(a);
+        if (types == null || types.isEmpty()) {
+            return a;
+        }
+        List<String> labels = new ArrayList<>();
+        for (OtherArtifacts.TypeStat st : others.stats) {
+            if (types.contains(st.type)) {
+                labels.add(st.label);
+            }
+        }
+        return String.join(" · ", labels);
+    }
+
+    /** 일치 0건일 때 보여 줄 조건(Autopsy 이름 · 우리말). */
+    private static String conditions(String kind, String keyword, String host, String from, String to) {
+        StringBuilder b = new StringBuilder("종류 ").append(kind);
+        if (!keyword.isEmpty()) {
+            b.append(", 키워드 ").append(keyword);
+        }
+        if (!host.isEmpty()) {
+            b.append(", 사이트 ").append(host);
+        }
+        if (!from.isEmpty() || !to.isEmpty()) {
+            b.append(", 기간 ").append(from.isEmpty() ? "처음" : from).append(" ~ ").append(to.isEmpty() ? "끝" : to);
+        }
+        return b.toString();
     }
 
     private int limitArg(Map<String, Object> args, int def) {
@@ -1038,8 +1071,10 @@ final class BrowsingAnalysis {
         Set<String> types = others.typesFor(typeArg);
         if (types != null && types.isEmpty()) {
             StringBuilder b = new StringBuilder("'").append(typeArg).append("' 에 맞는 종류가 없습니다. 있는 종류: ");
-            others.stats.stream().limit(40).forEach(st -> b.append(CaseRecord.shortType(st.type)).append(' '));
-            return b.toString().trim() + "\n";
+            others.stats.stream().limit(40).forEach(st -> b.append(st.label).append(" (")
+                    .append(CaseRecord.shortType(st.type)).append("), "));
+            b.setLength(b.length() - 2);
+            return b.append('\n').toString();
         }
         String keyword = str(args, "keyword").toLowerCase(Locale.ROOT);
         String fromArg = str(args, "time_from");
@@ -1073,17 +1108,8 @@ final class BrowsingAnalysis {
         }
         StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
         if (hits.isEmpty()) {
-            o.append(". 조건: type=").append(typeArg.isEmpty() ? "any" : typeArg);
-            if (!keyword.isEmpty()) {
-                o.append(", keyword=").append(keyword);
-            }
-            if (!fromArg.isEmpty()) {
-                o.append(", from=").append(fromArg);
-            }
-            if (!toArg.isEmpty()) {
-                o.append(", to=").append(toArg);
-            }
-            return o.append('\n').toString();
+            return o.append(". 조건: ").append(conditions(artifactLabel(typeArg), keyword, "", fromArg, toArg))
+                    .append('\n').toString();
         }
         if (perType.size() > 1) {
             o.append(" (종류별 ");
@@ -1122,7 +1148,7 @@ final class BrowsingAnalysis {
         for (WebRecord r : records) {
             if (r.kind != WebRecord.Kind.COOKIE && r.kind != WebRecord.Kind.CACHE
                     && r.time >= from && r.time <= to) {
-                groups.computeIfAbsent(r.kind.key, k -> new ArrayList<>()).add(r);
+                groups.computeIfAbsent(r.kind.label, k -> new ArrayList<>()).add(r);
             }
         }
         for (CaseRecord r : others.records) {
@@ -1212,7 +1238,7 @@ final class BrowsingAnalysis {
         }
         StringBuilder o = new StringBuilder(host).append(" 관련 기록\n");
         stat.forEach((k, s) -> {
-            o.append("- ").append(k.key).append(' ').append(s[0]).append("건");
+            o.append("- ").append(k.label).append(' ').append(s[0]).append("건");
             if (s[1] > 0) {
                 o.append(" (").append(digest.time(s[1])).append(" ~ ").append(digest.time(s[2])).append(')');
             }

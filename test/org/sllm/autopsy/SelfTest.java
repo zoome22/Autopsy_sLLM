@@ -26,7 +26,7 @@ public final class SelfTest {
         String report = a.report();
         check("HIS-002 안티포렌식 어휘(ccleaner)", report.contains("HIS-002") && report.contains("ccleaner"));
         check("HIS-003 다운로드 출처가 방문 기록에 없음(mega.nz)", report.contains("HIS-003") && report.contains("mega.nz"));
-        check("인벤토리", a.inventory().contains("history") && a.inventory().contains("download 2건"));
+        check("인벤토리", a.inventory().contains("Web History") && a.inventory().contains("Web Downloads 2건"));
 
         // 선조회
         check("날짜 + 시간대 → 그날 밤 기록 검색",
@@ -257,6 +257,15 @@ public final class SelfTest {
         check("모르는 종류면 있는 종류를 알려 줌",
                 a.runTool("search_artifacts", "{\"type\":\"zzz\"}").contains("prog_run"));
 
+        check("종류 이름을 Autopsy 이름으로", "Run Programs".equals(a.artifactLabel("prog_run"))
+                && "Web History".equals(a.artifactLabel("history")) && "전체".equals(a.artifactLabel("any"))
+                && "zzz".equals(a.artifactLabel("zzz")));
+        String none = a.runTool("search_artifacts", "{\"type\":\"prog_run\",\"keyword\":\"사진 편집\"}");
+        check("0건 조건도 Autopsy 이름", none.contains("종류 Run Programs, 키워드 사진 편집") && !none.contains("type="));
+        check("결과 줄도 Autopsy 이름", a.runTool("search_records", "{\"artifact\":\"history\",\"limit\":1}")
+                .contains("[Web History]"));
+        check("Web History 로도 조회", a.runTool("search_records", "{\"artifact\":\"Web Downloads\"}").contains("일치 2건"));
+
         String tl = a.runTool("timeline", "{\"time_from\":\"2024-03-11 23:00\",\"time_to\":\"2024-03-11 23:59\"}");
         check("timeline 이 웹과 실행 기록을 함께 시각순으로",
                 tl.contains("ccsetup624.exe") && tl.contains("CCLEANER64.EXE")
@@ -300,7 +309,7 @@ public final class SelfTest {
         idx.build(SelfTest::fakeEmbed, null, "fake", m -> { });
         a.semantic = idx;
         String sem = a.runTool("semantic_search", "{\"query\":\"sandisk usb\",\"artifact\":\"other\"}");
-        check("의미 검색이 기타 아티팩트도 찾음", sem.contains("SanDisk") && sem.contains("device_attached"));
+        check("의미 검색이 기타 아티팩트도 찾음", sem.contains("SanDisk") && sem.contains("[USB Device Attached]") && !sem.contains("device_attached"));
         check("의미 검색 종류 목록에 other", a.toolDefinitions().toString().contains("other"));
         a.semantic = null;
     }

@@ -6,18 +6,28 @@ import java.util.Locale;
 final class WebRecord {
 
     enum Kind {
-        HISTORY("history"), SEARCH("search"), DOWNLOAD("download"),
-        COOKIE("cookie"), BOOKMARK("bookmark"), CACHE("cache");
+        HISTORY("history", "Web History"), SEARCH("search", "Web Search"), DOWNLOAD("download", "Web Downloads"),
+        COOKIE("cookie", "Web Cookies"), BOOKMARK("bookmark", "Web Bookmarks"), CACHE("cache", "Web Cache");
 
         final String key;
+        /** Autopsy 트리에 보이는 이름. */
+        final String label;
 
-        Kind(String key) {
+        Kind(String key, String label) {
             this.key = key;
+            this.label = label;
         }
 
+        /** "history" · "Web History" · "web_history" · "TSK_WEB_HISTORY" 를 다 받는다. */
         static Kind fromKey(String k) {
+            String a = k == null ? "" : k.trim().toLowerCase(Locale.ROOT).replace(' ', '_');
+            if (a.startsWith("tsk_")) {
+                a = a.substring(4);
+            }
             for (Kind x : values()) {
-                if (x.key.equals(k)) {
+                String label = x.label.toLowerCase(Locale.ROOT).replace(' ', '_');
+                if (x.key.equals(a) || label.equals(a) || ("web_" + x.key).equals(a)
+                        || (x == SEARCH && a.equals("web_search_query"))) {
                     return x;
                 }
             }

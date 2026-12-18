@@ -328,7 +328,7 @@ final class Evidence {
         String what = r.text.isEmpty() ? r.url : r.kind == WebRecord.Kind.DOWNLOAD
                 ? r.text.substring(Math.max(r.text.lastIndexOf('\\'), r.text.lastIndexOf('/')) + 1) : r.text;
         String text = BrowsingAnalysis.clip(what, 80) + (r.host.isEmpty() ? "" : " · " + r.host);
-        return new Item(r.artifactId, r.time, label(r.kind), stamp + "  " + text);
+        return new Item(r.artifactId, r.time, r.kind.label, stamp + "  " + text);
     }
 
     private static Item item(CaseRecord r, String stamp) {
@@ -339,22 +339,5 @@ final class Evidence {
             }
         }
         return new Item(r.artifactId, r.time, r.label, stamp + "  " + BrowsingAnalysis.clip(String.join(" · ", v), 100));
-    }
-
-    private static String label(WebRecord.Kind k) {
-        switch (k) {
-            case HISTORY:
-                return "Web History";
-            case SEARCH:
-                return "Web Search";
-            case DOWNLOAD:
-                return "Web Downloads";
-            case BOOKMARK:
-                return "Web Bookmarks";
-            case COOKIE:
-                return "Web Cookies";
-            default:
-                return "Web Cache";
-        }
     }
 }

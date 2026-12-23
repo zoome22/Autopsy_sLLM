@@ -285,6 +285,8 @@ final class BrowsingAnalysis {
     /** 전체 개요 · 인사처럼 RAG가 도움이 안 되는 질문. */
     private static final Pattern Q_OVERVIEW = Pattern.compile(
             "요약|정리\\s*해|전체|통계|가장|많이|순위|몇\\s*건|몇\\s*번|안녕|고마|감사");
+    /** 앞 대화를 가리키는 말. 글자 그대로 RAG 로 찾으면 엉뚱하므로 선조회하지 않고 모델이 앞 대화의 조회를 다시 부르게 둔다. */
+    private static final Pattern Q_BACKREF = Pattern.compile("아까|방금|앞에서|위에서|그거|그것|그건|그게|말한|말했던|얘기한");
     private static final Pattern Q_AROUND = Pattern.compile("전후|앞뒤|전에|후에|이전|이후|직전|직후|다음에|그\\s*다음|그러고|하고\\s*나서");
 
     /**
@@ -407,7 +409,7 @@ final class BrowsingAnalysis {
         // 날짜 · 사이트 · 은폐 어휘가 없는 주제 질문("구직 활동 했어?") — 뜻이 가까운 기록을 먼저 찾는다
         SemanticIndex sem = semantic;
         if (out.isEmpty() && sem != null && sem.ready() && question.trim().length() >= 4
-                && !Q_OVERVIEW.matcher(q).find()) {
+                && !Q_OVERVIEW.matcher(q).find() && !Q_BACKREF.matcher(q).find()) {
             out.add(new String[]{"semantic_search", MiniJson.stringify(MiniJson.obj("query", question.trim()))});
         }
         return out.size() > 5 ? new ArrayList<>(out.subList(0, 5)) : out;

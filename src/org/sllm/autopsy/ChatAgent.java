@@ -35,16 +35,24 @@ final class ChatAgent {
     private static final int MAX_TOOL_ROUNDS = 8;
     private static final int MAX_TOKENS = 4096;
     private static final int LOOP_NEEDLE = 160;
-    /** 답변 · 도구 결과 몫으로 남겨 두는 컨텍스트(토큰). */
-    private static final int REPLY_RESERVE = 3000;
-    /** 대화 기록에 최소한 남길 예산(글자). */
-    private static final int MIN_HISTORY = 4000;
+    /** 대화 기록에 최소한 남길 예산(토큰). */
+    private static final int MIN_HISTORY = 2000;
+    /** 토큰 추정이 빗나갈 때를 위한 여유(토큰). */
+    private static final int MARGIN = 256;
+    /** 서버가 '컨텍스트 초과' 라고 할 때 줄여서 다시 보내는 횟수. */
+    private static final int OVERFLOW_RETRIES = 3;
 
     private final LlmClient client;
     private final BrowsingAnalysis data;
     private volatile String model;
     private final String system;
-    private final long historyBudgetChars;
+    private volatile int contextTokens;
+    /** 답변 몫(max_tokens). 생각 단계도 여기서 쓴다. */
+    private final int replyTokens;
+    /**
+     * 글자당 토큰. 처음엔 한국어 기준 1.0 으로 넉넉히 잡고, 서버가 알려 준 실제 토큰 수(usage)로 고쳐 간다.
+     */
+    private volatile double tokensPerChar = 1.0;
     private final double temperature;
     private final List<Map<String, Object>> messages = new ArrayList<>();
     /** 도구 호출을 거절한 모델. 이 모델에는 도구 없이, 조회 결과를 글로 붙여 보낸다. */
@@ -60,14 +68,25 @@ final class ChatAgent {
         this.model = model;
         this.system = system;
         this.temperature = temperature;
-        // 한국어는 대략 1글자 ≈ 1토큰으로 본다
-        this.historyBudgetChars = Math.max(MIN_HISTORY, (long) contextTokens - REPLY_RESERVE - system.length());
+        this.contextTokens = contextTokens;
+        this.replyTokens = replyTokens(contextTokens);
         reset();
+    }
+
+    /** 답변 몫: 컨텍스트의 1/4, 1024~4096 토큰. */
+    static int replyTokens(int contextTokens) {
+        return Math.max(1024, Math.min(MAX_TOKENS, contextTokens / 4));
     }
 
     /** 집계만으로 컨텍스트를 거의 다 쓰는지. */
     boolean systemTooLarge(int contextTokens) {
-        return (long) contextTokens - REPLY_RESERVE - system.length() < MIN_HISTORY;
+        return (long) contextTokens - replyTokens(contextTokens) - MARGIN - system.length() < MIN_HISTORY;
+    }
+
+    /** 대화 기록에 쓸 수 있는 글자 수(시스템 프롬프트 포함). */
+    private long budgetChars() {
+        long tokens = Math.max(MIN_HISTORY, (long) contextTokens - replyTokens - MARGIN);
+        return (long) (tokens / tokensPerChar);
     }
 
     /** 대화 중에 모델을 바꾼다. 기록은 그대로 이어진다. */
@@ -84,13 +103,47 @@ final class ChatAgent {
         messages.add(MiniJson.obj("role", "system", "content", system));
     }
 
+    /**
+     * 저장해 둔 대화를 이어 간다. 질문마다 그때 부른 도구(이름 · 인자)와 결과 요약 한 줄, 그리고 답을 되살린다.
+     * 결과 원문은 넣지 않는다: 정확한 값이 필요하면 모델이 같은 도구를 다시 부르게 한다(코드 조회는 빠르고 결정론적).
+     *
+     * @param questionAnswer {질문, 답}
+     * @param calls          질문마다 {도구 이름, 인자 JSON, 결과 요약}. null 이거나 짧으면 도구 없이 되살린다
+     */
+    synchronized void restore(List<String[]> questionAnswer, List<List<String[]>> calls) {
+        reset();
+        for (int t = 0; t < questionAnswer.size(); t++) {
+            String[] qa = questionAnswer.get(t);
+            messages.add(MiniJson.obj("role", "user", "content", qa[0]));
+            List<String[]> c = calls == null || t >= calls.size() ? List.of() : calls.get(t);
+            if (!c.isEmpty()) {
+                List<Object> callList = new ArrayList<>();
+                for (int i = 0; i < c.size(); i++) {
+                    callList.add(MiniJson.obj("id", "past_" + t + "_" + i, "type", "function",
+                            "function", MiniJson.obj("name", c.get(i)[0], "arguments", c.get(i)[1].isEmpty() ? "{}" : c.get(i)[1])));
+                }
+                messages.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", callList));
+                for (int i = 0; i < c.size(); i++) {
+                    messages.add(MiniJson.obj("role", "tool", "tool_call_id", "past_" + t + "_" + i,
+                            "content", ContextFit.pastResult(c.get(i)[2])));
+                }
+            }
+            messages.add(MiniJson.obj("role", "assistant", "content", qa[1]));
+        }
+    }
+
+    /** 지금 대화 기록의 사본(시험용). */
+    synchronized List<Map<String, Object>> history() {
+        return new ArrayList<>(messages);
+    }
+
     /** 질문 하나를 처리한다. 실패 · 취소한 턴은 기록에서 되돌린다. thinking=false 면 생각 단계를 끈다. */
     synchronized Outcome ask(String question, boolean thinking, Listener l) throws IOException {
-        trimHistory();
         int mark = messages.size();
         messages.add(MiniJson.obj("role", "user", "content", question));
         client.resetCancel();
         data.startTurn();
+        int overflows = 0;
         try {
             prefetch(question, l);
             for (int round = 0; round <= MAX_TOOL_ROUNDS; round++) {
@@ -101,11 +154,27 @@ final class ChatAgent {
                 if (lastRound) {
                     l.onNotice("조회를 " + MAX_TOOL_ROUNDS + "번 했습니다. 지금까지 찾은 기록으로 답합니다.");
                 }
+                // 보내기 전에 컨텍스트에 맞춘다(지난 턴 → 앞선 도구 결과 → 최근 결과 순으로 줄임)
+                long toolChars = useTools ? MiniJson.stringify(data.toolDefinitions()).length() : 0;
+                mark = ContextFit.fit(messages, mark, budgetChars(), toolChars);
+                Map<String, Object> body = requestBody(m, useTools, lastRound, thinking);
+                @SuppressWarnings("unchecked")
+                long sentChars = ContextFit.size((List<Map<String, Object>>) body.get("messages")) + toolChars;
                 Reply reply = new Reply();
                 try {
-                    client.streamChat(MiniJson.stringify(requestBody(m, useTools, lastRound, thinking)),
-                            chunk -> reply.accept(chunk, l, client));
+                    client.streamChat(MiniJson.stringify(body), chunk -> reply.accept(chunk, l, client));
                 } catch (IOException ex) {
+                    int[] over = ContextFit.exceeded(ex.getMessage());
+                    if (over != null && reply.isEmpty()) {
+                        if (++overflows > OVERFLOW_RETRIES) {
+                            throw new IOException("대화가 모델 컨텍스트(" + contextTokens + " 토큰)를 넘었습니다. "
+                                    + "'새 대화' 를 누르거나 '⚙ 연결 설정 › 고급 설정' 에서 컨텍스트를 늘리세요.", ex);
+                        }
+                        learnOverflow(over, sentChars);
+                        l.onNotice("요청이 모델 컨텍스트보다 커서 앞선 기록을 줄여 다시 보냅니다.");
+                        round--;
+                        continue;
+                    }
                     if (useTools && reply.isEmpty() && rejectsTools(ex)) {
                         // 도구를 지원하지 않는 모델 · 템플릿. 이 모델에는 도구 없이 다시 묻는다
                         noToolModels.add(m);
@@ -119,6 +188,7 @@ final class ChatAgent {
                     truncate(mark);
                     return Outcome.CANCELLED;
                 }
+                learnUsage(reply.promptTokens, sentChars);
                 if (reply.looped) {
                     l.onToken("\n\n(같은 내용이 되풀이되어 생성을 멈췄습니다)");
                 }
@@ -146,7 +216,9 @@ final class ChatAgent {
         List<Map<String, Object>> msgs = useTools ? messages
                 : lastRound ? withFinalNudge(plainMessages(messages)) : plainMessages(messages);
         Map<String, Object> body = MiniJson.obj("messages", msgs, "stream", true, "temperature", temperature,
-                "max_tokens", MAX_TOKENS,
+                "max_tokens", replyTokens,
+                // 실제 프롬프트 토큰 수를 받아 글자당 토큰을 고친다
+                "stream_options", MiniJson.obj("include_usage", true),
                 // 추론 모델(Qwen3 등)의 생각 단계. 끄면 몇 배 빠르다. 모르는 서버는 무시한다
                 "chat_template_kwargs", MiniJson.obj("enable_thinking", thinking));
         if (useTools) {
@@ -191,6 +263,8 @@ final class ChatAgent {
         /** {id, name, arguments}. 조각으로 오므로 이어 붙인다. */
         final List<String[]> calls = new ArrayList<>();
         boolean looped;
+        /** 서버가 알려 준 프롬프트 토큰 수(모르면 0). */
+        long promptTokens;
 
         boolean isEmpty() {
             return text.length() == 0 && calls.isEmpty();
@@ -198,6 +272,10 @@ final class ChatAgent {
 
         @SuppressWarnings("unchecked")
         void accept(Map<String, Object> chunk, Listener l, LlmClient client) {
+            long pt = promptTokens(chunk);
+            if (pt > 0) {
+                promptTokens = pt;
+            }
             Map<String, Object> delta = delta(chunk);
             if (delta == null) {
                 return;
@@ -250,6 +328,28 @@ final class ChatAgent {
                     call[2] += MiniJson.stringify(fn.get("arguments"));
                 }
             }
+        }
+
+        /** usage.prompt_tokens, 없으면 llama.cpp 의 timings(prompt_n + cache_n). */
+        @SuppressWarnings("unchecked")
+        static long promptTokens(Map<String, Object> chunk) {
+            if (chunk.get("usage") instanceof Map) {
+                Object p = ((Map<String, Object>) chunk.get("usage")).get("prompt_tokens");
+                if (p instanceof Number && ((Number) p).longValue() > 0) {
+                    return ((Number) p).longValue();
+                }
+            }
+            if (chunk.get("timings") instanceof Map) {
+                Map<String, Object> t = (Map<String, Object>) chunk.get("timings");
+                long n = 0;
+                for (String k : new String[]{"prompt_n", "cache_n"}) {
+                    if (t.get(k) instanceof Number) {
+                        n += ((Number) t.get(k)).longValue();
+                    }
+                }
+                return n;
+            }
+            return 0;
         }
 
         @SuppressWarnings("unchecked")
@@ -388,39 +488,24 @@ final class ChatAgent {
         }
     }
 
-    private static long sizeOf(Map<String, Object> m) {
-        long n = 0;
-        if (m.get("content") instanceof String) {
-            n += ((String) m.get("content")).length();
+    /** 서버가 알려 준 실제 토큰 수로 글자당 토큰을 고친다(10% 여유). */
+    private void learnUsage(long promptTokens, long sentChars) {
+        if (promptTokens > 0 && sentChars > 1000) {
+            tokensPerChar = ratio(promptTokens, sentChars);
         }
-        if (m.get("tool_calls") != null) {
-            n += MiniJson.stringify(m.get("tool_calls")).length();
-        }
-        return n;
     }
 
-    /** 오래된 턴부터 버린다. user 메시지 경계에서만 잘라 도구 호출 · 결과 짝을 지킨다. */
-    private void trimHistory() {
-        long total = 0;
-        for (int i = 1; i < messages.size(); i++) {
-            total += sizeOf(messages.get(i));
+    /** 컨텍스트 초과 오류에서 배운다: 실제 토큰 수를 알면 그 비율로, 모르면 30% 더 크게 본다. */
+    private void learnOverflow(int[] over, long sentChars) {
+        if (over[1] > 0 && over[1] < contextTokens) {
+            contextTokens = over[1]; // 서버의 실제 컨텍스트(슬롯 나눔 등)가 더 작다
         }
-        while (total > historyBudgetChars) {
-            int nextUser = -1;
-            for (int i = 2; i < messages.size(); i++) {
-                if ("user".equals(messages.get(i).get("role"))) {
-                    nextUser = i;
-                    break;
-                }
-            }
-            if (nextUser < 0) {
-                break;
-            }
-            for (int i = 1; i < nextUser; i++) {
-                total -= sizeOf(messages.get(1));
-                messages.remove(1);
-            }
-        }
+        double r = over[0] > 0 && sentChars > 0 ? ratio(over[0], sentChars) : tokensPerChar * 1.3;
+        tokensPerChar = Math.max(r, tokensPerChar * 1.1);
+    }
+
+    static double ratio(long tokens, long chars) {
+        return Math.max(0.2, Math.min(3.0, tokens * 1.1 / chars));
     }
 
     private static String firstLine(String s) {

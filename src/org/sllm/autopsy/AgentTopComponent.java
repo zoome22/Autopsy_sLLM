@@ -17,6 +17,7 @@ import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -28,14 +29,20 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.DefaultListCellRenderer;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JDialog;
+import javax.swing.JList;
+import javax.swing.JOptionPane;
+import javax.swing.ListSelectionModel;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
+import org.openide.util.Lookup;
 import org.openide.windows.Mode;
 import org.openide.windows.TopComponent;
 import org.openide.windows.WindowManager;
@@ -45,6 +52,7 @@ import org.sleuthkit.autopsy.coreutils.TimeZoneUtils;
 import org.sleuthkit.autopsy.directorytree.DirectoryTreeTopComponent;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.Content;
+import org.sleuthkit.datamodel.SleuthkitCase;
 import org.sleuthkit.datamodel.TskCoreException;
 
 /**
@@ -80,6 +88,7 @@ public final class AgentTopComponent extends TopComponent {
     private final JTextArea input = new JTextArea(3, 40);
     private final JButton sendButton = new JButton("보내기");
     private final JButton newChatButton = new JButton("새 대화");
+    private final JButton historyButton = new JButton("지난 대화…");
     private final JCheckBox thinking = new JCheckBox("생각 모드");
 
     private State state = State.SETUP;
@@ -102,6 +111,14 @@ public final class AgentTopComponent extends TopComponent {
     private boolean gotAnswer;
     /** 이번 질문에 받은 답변 글(근거 아티팩트를 고를 때 쓴다). */
     private final StringBuilder answerText = new StringBuilder();
+    /** 이번 질문에 화면에 보인 도구 줄 {줄, 결과 요약}. 대화 DB 에 함께 저장한다. */
+    private final List<String[]> turnTools = new ArrayList<>();
+    /** 케이스 폴더의 대화 DB. 처음 쓸 때 연다. */
+    private ConversationStore store;
+    private boolean storeWarned;
+    /** 지금 대화의 DB id(0 = 아직 저장 안 함)와 그 데이터 소스. */
+    private long conversationId;
+    private long conversationDs = Long.MIN_VALUE;
 
     private final PropertyChangeListener caseListener = evt -> {
         if (evt.getNewValue() == null) { // 케이스 닫힘
@@ -192,6 +209,11 @@ public final class AgentTopComponent extends TopComponent {
         }
         agent = null;
         analysis = null;
+        conversationId = 0;
+        if (store != null) {
+            store.close();
+            store = null;
+        }
         analyses.values().forEach(a -> {
             if (a.semantic != null) {
                 a.semantic.cancel();
@@ -254,6 +276,8 @@ public final class AgentTopComponent extends TopComponent {
 
         JPanel options = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         options.add(newChatButton);
+        historyButton.setToolTipText("이 데이터 소스에서 전에 나눈 대화를 열어 이어 갑니다(케이스 폴더에 저장됨)");
+        options.add(historyButton);
         thinking.setToolTipText("추론 모델(Qwen3 등)이 답하기 전에 생각하고 그 과정을 보여 줍니다. 몇 배 느립니다.");
         options.add(thinking);
         options.add(new JLabel("<html><small>Enter 보내기 · Shift+Enter 줄바꿈 · 답변의 근거 기록은 Autopsy 에서 확인하세요</small></html>"));
@@ -293,9 +317,11 @@ public final class AgentTopComponent extends TopComponent {
                 if (analysis != null) {
                     analysis.resetEvidence();
                 }
+                conversationId = 0;
                 transcript.block(Transcript.Kind.SYSTEM, "── 새 대화 ──");
             }
         });
+        historyButton.addActionListener(e -> showHistory());
         settingsButton.addActionListener(e -> {
             if (SettingsDialog.show(this)) {
                 client = null;
@@ -337,6 +363,7 @@ public final class AgentTopComponent extends TopComponent {
         downloadModelButton.setEnabled(idle);
         settingsButton.setEnabled(idle);
         newChatButton.setEnabled(ready);
+        historyButton.setEnabled(ready);
         input.setEnabled(ready);
         for (Component c : quickPanel.getComponents()) {
             c.setEnabled(ready);
@@ -531,6 +558,12 @@ public final class AgentTopComponent extends TopComponent {
                         + "고급 설정에서 컨텍스트를 늘리세요.");
             }
             transcript.block(Transcript.Kind.REPORT, analysis.report().trim());
+            conversationId = 0;
+            int saved = savedCount(ds == null ? -1 : ds.key);
+            if (saved > 0) {
+                transcript.block(Transcript.Kind.SYSTEM, "이 데이터 소스에 저장된 대화가 " + saved
+                        + "개 있습니다. '지난 대화…' 로 열어 이어 갈 수 있습니다.");
+            }
         } else {
             agent.setModel(conn.model);
         }
@@ -665,6 +698,8 @@ public final class AgentTopComponent extends TopComponent {
         inReasoning = false;
         gotAnswer = false;
         answerText.setLength(0);
+        turnTools.clear();
+        final DataSourceItem askedDs = (DataSourceItem) dataSources.getSelectedItem();
         final BrowsingAnalysis data = analysis;
         final int shownBefore = data == null ? 0 : data.shownCount();
         setState(State.GENERATING);
@@ -707,13 +742,20 @@ public final class AgentTopComponent extends TopComponent {
                     transcript.endAnswer();
                     inReasoning = false;
                     status(AMBER, "기록 조회 중…", null, null);
-                    transcript.block(Transcript.Kind.TOOL, "🔎 " + describeTool(name, args, data));
+                    String line = "🔎 " + describeTool(name, args, data);
+                    turnTools.add(new String[]{line, "", name, MiniJson.stringify(args)});
+                    transcript.block(Transcript.Kind.TOOL, line);
                 });
             }
 
             @Override
             public void onToolResult(String name, String summary) {
-                SwingUtilities.invokeLater(() -> transcript.append(Transcript.Kind.TOOL, "  → " + summary + "\n"));
+                SwingUtilities.invokeLater(() -> {
+                    if (!turnTools.isEmpty()) {
+                        turnTools.get(turnTools.size() - 1)[1] = summary;
+                    }
+                    transcript.append(Transcript.Kind.TOOL, "  → " + summary + "\n");
+                });
             }
 
             @Override
@@ -741,6 +783,8 @@ public final class AgentTopComponent extends TopComponent {
                         transcript.block(Transcript.Kind.SYSTEM, "(모델이 빈 답을 냈습니다. 질문을 바꾸거나 다른 모델로 물어보세요)");
                     } else if (data != null) {
                         List<Evidence.Item> ev = data.evidence(answerText.toString());
+                        saveTurn(askedDs, new ConversationStore.Turn(q, answerText.toString(), new ArrayList<>(turnTools),
+                                ev, a.model(), started, System.currentTimeMillis()));
                         if (!ev.isEmpty()) {
                             transcript.evidence(ev);
                         } else if (data.shownCount() == shownBefore) {
@@ -764,6 +808,234 @@ public final class AgentTopComponent extends TopComponent {
                 showReady(String.format("마지막 답변 %.1f초", (System.currentTimeMillis() - started) / 1000.0));
             }
         }.execute();
+    }
+
+    // ------------------------------------------------------------ 대화 기록(케이스 폴더의 conversations.db)
+
+    /**
+     * Autopsy 가 쓰는 SQLite 드라이버. core 모듈이 org.sqlite 를 공개하지 않아 import 할 수 없으므로,
+     * 그 jar 를 가진 클래스 로더(데이터 모델과 같은 로더)에서 받아 java.sql 로만 쓴다.
+     */
+    private static java.sql.Driver sqliteDriver() throws java.sql.SQLException {
+        ClassLoader[] loaders = {AgentTopComponent.class.getClassLoader(), SleuthkitCase.class.getClassLoader(),
+            Lookup.getDefault().lookup(ClassLoader.class)};
+        for (ClassLoader cl : loaders) {
+            if (cl == null) {
+                continue;
+            }
+            try {
+                return (java.sql.Driver) Class.forName("org.sqlite.JDBC", true, cl).getDeclaredConstructor().newInstance();
+            } catch (ReflectiveOperationException | LinkageError | ClassCastException ex) {
+                // 다음 로더
+            }
+        }
+        throw new java.sql.SQLException("Autopsy 의 SQLite 드라이버(org.sqlite.JDBC)를 찾지 못했습니다");
+    }
+
+    /** 이 케이스의 대화 DB. 열지 못하면 한 번 알리고 null. */
+    private ConversationStore store() {
+        try {
+            File f = new File(Case.getCurrentCaseThrows().getModuleDirectory(),
+                    "sLLM" + File.separator + "conversations.db");
+            if (store != null && store.file.equals(f)) {
+                return store;
+            }
+            if (store != null) {
+                store.close();
+            }
+            store = ConversationStore.open(f, sqliteDriver());
+            return store;
+        } catch (Exception ex) {
+            LOG.log(Level.WARNING, "sLLM: conversation db", ex);
+            if (!storeWarned) {
+                storeWarned = true;
+                transcript.block(Transcript.Kind.ERROR, "대화 기록을 저장할 수 없습니다(대화는 그대로 됩니다): " + ex.getMessage());
+            }
+            return null;
+        }
+    }
+
+    private int savedCount(long dsKey) {
+        ConversationStore s = store();
+        try {
+            return s == null ? 0 : s.list(dsKey).size();
+        } catch (java.sql.SQLException ex) {
+            LOG.log(Level.WARNING, "sLLM: conversation list", ex);
+            return 0;
+        }
+    }
+
+    /** 답을 받은 질문 하나를 지금 대화에 저장한다(대화가 없으면 만든다). */
+    private void saveTurn(DataSourceItem ds, ConversationStore.Turn turn) {
+        ConversationStore s = store();
+        if (s == null) {
+            return;
+        }
+        long key = ds == null ? -1 : ds.key;
+        try {
+            if (conversationId == 0 || conversationDs != key) {
+                conversationId = s.create(key, ds == null ? "전체" : ds.label, turn.started);
+                conversationDs = key;
+            }
+            s.add(conversationId, turn);
+        } catch (java.sql.SQLException ex) {
+            LOG.log(Level.WARNING, "sLLM: save turn", ex);
+            transcript.block(Transcript.Kind.ERROR, "대화 기록을 저장하지 못했습니다: " + ex.getMessage());
+        }
+    }
+
+    private static String when(long epochMs) {
+        return java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                .format(java.time.Instant.ofEpochMilli(epochMs).atZone(java.time.ZoneId.systemDefault()));
+    }
+
+    /** 이 데이터 소스의 지난 대화 목록 창. 열기 · 삭제. */
+    private void showHistory() {
+        ConversationStore s = store();
+        DataSourceItem ds = (DataSourceItem) dataSources.getSelectedItem();
+        if (s == null || state != State.READY) {
+            return;
+        }
+        List<ConversationStore.Summary> list;
+        try {
+            list = s.list(ds == null ? -1L : ds.key);
+        } catch (java.sql.SQLException ex) {
+            transcript.block(Transcript.Kind.ERROR, "대화 기록을 읽지 못했습니다: " + ex.getMessage());
+            return;
+        }
+        if (list.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "이 데이터 소스(" + (ds == null ? "전체" : ds.label) + ")에 저장된 대화가 없습니다.\n"
+                    + "질문에 답을 받으면 케이스 폴더에 저장됩니다:\n" + s.file, "지난 대화", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        JList<ConversationStore.Summary> view = new JList<>(list.toArray(new ConversationStore.Summary[0]));
+        view.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        view.setSelectedIndex(0);
+        view.setCellRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> l, Object v, int i, boolean sel, boolean focus) {
+                ConversationStore.Summary c = (ConversationStore.Summary) v;
+                String text = "<html><b>" + escape(c.title) + "</b><br><small>" + when(c.updated) + " · 질문 " + c.turns
+                        + "개" + (c.id == conversationId ? " · 지금 대화" : "") + "</small></html>";
+                return super.getListCellRendererComponent(l, text, i, sel, focus);
+            }
+        });
+        JDialog d = new JDialog(SwingUtilities.getWindowAncestor(this), "지난 대화 — " + (ds == null ? "전체" : ds.label),
+                java.awt.Dialog.ModalityType.APPLICATION_MODAL);
+        JButton open = new JButton("열어서 이어 가기");
+        JButton delete = new JButton("삭제");
+        JButton close = new JButton("닫기");
+        Runnable openSel = () -> {
+            ConversationStore.Summary c = view.getSelectedValue();
+            if (c != null) {
+                d.dispose();
+                openConversation(s, c);
+            }
+        };
+        open.addActionListener(e -> openSel.run());
+        view.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() == 2) {
+                    openSel.run();
+                }
+            }
+        });
+        delete.addActionListener(e -> {
+            ConversationStore.Summary c = view.getSelectedValue();
+            if (c == null || JOptionPane.showConfirmDialog(d, "'" + c.title + "' 대화(질문 " + c.turns + "개)를 지웁니다. "
+                    + "되돌릴 수 없습니다.", "대화 삭제", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE)
+                    != JOptionPane.OK_OPTION) {
+                return;
+            }
+            try {
+                s.delete(c.id);
+                if (c.id == conversationId) {
+                    conversationId = 0;
+                }
+            } catch (java.sql.SQLException ex) {
+                JOptionPane.showMessageDialog(d, "지우지 못했습니다: " + ex.getMessage());
+            }
+            try {
+                List<ConversationStore.Summary> rest = s.list(ds == null ? -1L : ds.key);
+                view.setListData(rest.toArray(new ConversationStore.Summary[0]));
+                view.setSelectedIndex(0);
+                open.setEnabled(!rest.isEmpty());
+                delete.setEnabled(!rest.isEmpty());
+            } catch (java.sql.SQLException ex) {
+                d.dispose();
+            }
+        });
+        close.addActionListener(e -> d.dispose());
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 6));
+        buttons.add(delete);
+        buttons.add(open);
+        buttons.add(close);
+        JPanel body = new JPanel(new BorderLayout(0, 6));
+        body.setBorder(BorderFactory.createEmptyBorder(8, 8, 0, 8));
+        JLabel where = new JLabel("<html><small>저장 위치: 케이스 폴더\\ModuleOutput\\sLLM\\" + s.file.getName()
+                + "</small></html>");
+        where.setToolTipText(s.file.getPath());
+        body.add(where, BorderLayout.NORTH);
+        body.add(new JScrollPane(view), BorderLayout.CENTER);
+        body.add(buttons, BorderLayout.SOUTH);
+        d.setContentPane(body);
+        d.getRootPane().setDefaultButton(open);
+        d.setSize(560, 420);
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+    }
+
+    /** 지난 대화를 화면에 다시 그리고, 모델 기록을 되살려 이어 간다. */
+    private void openConversation(ConversationStore s, ConversationStore.Summary c) {
+        List<ConversationStore.Turn> turns;
+        try {
+            turns = s.turns(c.id);
+        } catch (java.sql.SQLException ex) {
+            transcript.block(Transcript.Kind.ERROR, "대화를 읽지 못했습니다: " + ex.getMessage());
+            return;
+        }
+        transcript.block(Transcript.Kind.SYSTEM, "── 지난 대화: " + c.title + " (" + when(c.created) + " ~ " + when(c.updated)
+                + ", 질문 " + turns.size() + "개) ──");
+        List<String[]> qa = new ArrayList<>();
+        for (ConversationStore.Turn t : turns) {
+            transcript.user(t.question);
+            for (String[] tool : t.tools) {
+                transcript.block(Transcript.Kind.TOOL, tool[0]);
+                if (!tool[1].isEmpty()) {
+                    transcript.append(Transcript.Kind.TOOL, "  → " + tool[1] + "\n");
+                }
+            }
+            transcript.answerToken(t.answer);
+            transcript.endAnswer();
+            if (!t.evidence.isEmpty()) {
+                transcript.evidence(t.evidence);
+            }
+            qa.add(new String[]{t.question, t.answer});
+        }
+        List<List<String[]>> calls = new ArrayList<>();
+        for (ConversationStore.Turn t : turns) {
+            List<String[]> past = new ArrayList<>();
+            for (String[] tool : t.tools) {
+                if (tool.length > 3 && !tool[2].isEmpty()) {
+                    past.add(new String[]{tool[2], tool[3], tool[1]});
+                }
+            }
+            calls.add(past);
+        }
+        if (agent != null) {
+            agent.restore(qa, calls);
+        }
+        if (analysis != null) {
+            analysis.resetEvidence();
+        }
+        conversationId = c.id;
+        conversationDs = c.dataSource;
+        transcript.block(Transcript.Kind.SYSTEM, "── 여기서부터 이어서 물어보면 이 대화에 저장됩니다 ──");
+    }
+
+    private static String escape(String s) {
+        return s == null ? "" : s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
     /** 근거 아티팩트를 Autopsy 트리에서 연다(결과 목록에서 그 행이 선택된다). */

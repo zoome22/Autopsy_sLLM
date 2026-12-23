@@ -72,13 +72,16 @@ if ($Test) {
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     New-Item -ItemType Directory -Force $out | Out-Null
     $pkg = Join-Path $src 'org\sllm\autopsy'
-    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex', 'CaseRecord', 'OtherArtifacts', 'Evidence') |
+    $files = @('WebRecord', 'BrowsingDigest', 'BrowsingAnalysis', 'MiniJson', 'LlmClient', 'ChatAgent', 'EngineInstaller', 'SemanticIndex', 'CaseRecord', 'OtherArtifacts', 'Evidence', 'ContextFit', 'ConversationStore') |
         ForEach-Object { Join-Path $pkg "$_.java" }
     $files += Join-Path $root 'test\org\sllm\autopsy\SelfTest.java'
     & (Find-Jdk 'javac') -encoding UTF-8 --release 17 -nowarn -d $out @files
     if ($LASTEXITCODE -ne 0) { throw 'javac 실패' }
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
-    & (Find-Jdk 'java') '-Dstdout.encoding=UTF-8' -cp $out org.sllm.autopsy.SelfTest $Url
+    # 대화 DB 시험용: Autopsy 에 든 sqlite-jdbc (없으면 그 시험만 건너뜀)
+    $sqlite = Get-ChildItem "$AutopsyDir\autopsy\modules\ext" -Filter 'sqlite-jdbc-*.jar' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
+    $testCp = if ($sqlite) { "$out;$($sqlite.FullName)" } else { $out }
+    & (Find-Jdk 'java') '-Dstdout.encoding=UTF-8' -cp $testCp org.sllm.autopsy.SelfTest $Url
     exit $LASTEXITCODE
 }
 

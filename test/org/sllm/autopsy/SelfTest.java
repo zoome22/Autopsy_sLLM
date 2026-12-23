@@ -46,6 +46,9 @@ public final class SelfTest {
         check("host_activity 가 방문 기록 누락을 알림", host.contains("project_backup.zip"));
         check("모르는 도구는 오류 문구", a.runTool("nope", "{}").contains("nope"));
 
+        contextFit(a);
+        conversations();
+
         // 대화 보조
         String para = "같은 문단이 계속 반복됩니다. 이 문장은 반복 감지 시험용으로 충분히 길어야 합니다. ".repeat(12);
         check("반복 감지", ChatAgent.repetitionCut(para) > 0);
@@ -123,6 +126,167 @@ public final class SelfTest {
             return false;
         } catch (IllegalArgumentException ex) {
             return true;
+        }
+    }
+
+    /** 대화 DB: 만들기 · 저장 · 목록 · 되읽기 · 삭제 · 다시 열기. sqlite-jdbc 가 없으면 건너뜀. */
+    private static void conversations() throws Exception {
+        java.sql.Driver driver;
+        try {
+            driver = (java.sql.Driver) Class.forName("org.sqlite.JDBC").getDeclaredConstructor().newInstance();
+        } catch (ClassNotFoundException ex) {
+            System.out.println("  --   대화 DB 시험 건너뜀(sqlite-jdbc 없음)");
+            return;
+        }
+        java.io.File dir = java.nio.file.Files.createTempDirectory("sllm-conv").toFile();
+        java.io.File f = new java.io.File(dir, "sLLM" + java.io.File.separator + "conversations.db");
+        long id;
+        try (ConversationStore s = ConversationStore.open(f, driver)) {
+            id = s.create(7, "image.E01", 1000);
+            s.create(7, "image.E01", 1500); // 질문 없는 대화는 목록에 안 나옴
+            s.add(id, new ConversationStore.Turn("메가에서 뭐 받았어?", "mega.nz 에서 project_backup.zip 을 받았습니다.",
+                    List.<String[]>of(new String[]{"🔎 사이트 기록 모으기 · mega.nz", "다운로드 1건", "host_activity", "{\"host\":\"mega.nz\"}"}),
+                    List.of(new Evidence.Item(101, 1710161400000L, "Web Downloads", "project_backup.zip")), "qwen", 1000, 2000));
+            s.add(id, new ConversationStore.Turn("그 전후로 뭐 했어?", "21:50 에 \"ccleaner\" 를 검색했습니다.\n줄바꿈",
+                    List.of(), List.of(), "qwen", 3000, 4000));
+            long other = s.create(-1, "전체", 5000);
+            s.add(other, new ConversationStore.Turn("전체 요약", "요약입니다", List.of(), List.of(), "", 5000, 6000));
+            List<ConversationStore.Summary> l = s.list(7L);
+            check("대화 DB: 데이터 소스별 목록(질문 있는 대화만)", l.size() == 1 && l.get(0).turns == 2);
+            check("대화 DB: 제목은 첫 질문", "메가에서 뭐 받았어?".equals(l.get(0).title) && l.get(0).updated == 4000);
+            check("대화 DB: 전체 목록은 최근 것부터", s.list(null).size() == 2 && s.list(null).get(0).dataSource == -1);
+        }
+        try (ConversationStore s = ConversationStore.open(f, driver)) { // 다시 열어도 남아 있음
+            List<ConversationStore.Turn> t = s.turns(id);
+            check("대화 DB: 다시 열어도 질문 · 답이 순서대로", t.size() == 2 && t.get(1).answer.contains("\"ccleaner\"")
+                    && t.get(1).answer.endsWith("줄바꿈"));
+            check("대화 DB: 도구 이름 · 인자도 저장(다시 조회용)", t.get(0).tools.get(0)[2].equals("host_activity")
+                    && t.get(0).tools.get(0)[3].contains("mega.nz"));
+            check("대화 DB: 도구 줄 · 근거 아티팩트 ID 도 저장", t.get(0).tools.get(0)[1].equals("다운로드 1건")
+                    && t.get(0).evidence.get(0).artifactId == 101 && t.get(0).evidence.get(0).label.equals("Web Downloads"));
+            s.delete(id);
+            check("대화 DB: 삭제", s.list(7L).isEmpty() && s.turns(id).isEmpty());
+        }
+        f.delete();
+        new java.io.File(dir, "sLLM").delete();
+        dir.delete();
+    }
+
+    /** 컨텍스트 맞추기: 줄이는 순서 · 오류 해석 · 가짜 서버의 '컨텍스트 초과' 에서 줄여 다시 보내기. */
+    private static void contextFit(BrowsingAnalysis a) throws Exception {
+        List<Map<String, Object>> m = new java.util.ArrayList<>();
+        m.add(MiniJson.obj("role", "system", "content", "S".repeat(100)));
+        m.add(MiniJson.obj("role", "user", "content", "옛 질문"));
+        m.add(MiniJson.obj("role", "assistant", "content", "옛 답".repeat(500)));
+        m.add(MiniJson.obj("role", "user", "content", "지금 질문"));
+        m.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "a"))));
+        m.add(MiniJson.obj("role", "tool", "tool_call_id", "a", "content", "앞선 결과 줄\n".repeat(400)));
+        m.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "b"))));
+        m.add(MiniJson.obj("role", "tool", "tool_call_id", "b", "content", "최근 결과 줄\n".repeat(300)));
+        int turn = ContextFit.fit(m, 3, 4000, 0);
+        check("맞추기: 지난 질문은 버리지 않고 요약으로 접음", turn == 1 && "지금 질문".equals(m.get(1).get("content"))
+                && ContextFit.memo(m.get(0)).contains("질문: 옛 질문") && ContextFit.memo(m.get(0)).contains("답: 옛 답"));
+        check("맞추기: 앞선 도구 결과를 줄임", ((String) m.get(3).get("content")).contains("앞선 조회 결과라 줄임"));
+        check("맞추기: 최근 결과는 그대로", !((String) m.get(5).get("content")).contains("줄임"));
+        check("맞추기: 예산 안", ContextFit.size(m) <= 4000);
+        ContextFit.fit(m, turn, 1200, 0);
+        check("맞추기: 그래도 넘치면 최근 결과도 잘라 예산 안", ContextFit.size(m) <= 1200
+                && ((String) m.get(5).get("content")).contains("뒷부분을 줄임"));
+        check("맞추기: 도구 결과 짝은 남김", m.size() == 6 && "b".equals(m.get(5).get("tool_call_id")));
+
+        // 지난 질문은 도구 결과부터 뺀다: 질문과 답은 그대로
+        List<Map<String, Object>> h = new java.util.ArrayList<>();
+        h.add(MiniJson.obj("role", "system", "content", "S".repeat(100)));
+        h.add(MiniJson.obj("role", "user", "content", "첫 질문"));
+        h.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "x"))));
+        h.add(MiniJson.obj("role", "tool", "tool_call_id", "x", "content", "큰 결과\n".repeat(600)));
+        h.add(MiniJson.obj("role", "assistant", "content", "첫 답: mega.nz 에서 project_backup.zip 을 받음"));
+        h.add(MiniJson.obj("role", "user", "content", "두 번째 질문"));
+        int t2 = ContextFit.fit(h, 5, 1000, 0);
+        check("맞추기: 지난 질문의 도구 결과는 요약 한 줄 + 다시 조회 안내로, 호출 · 질문 · 답은 남김", t2 == 5 && h.size() == 6
+                && "첫 질문".equals(h.get(1).get("content")) && h.get(2).get("tool_calls") != null
+                && String.valueOf(h.get(3).get("content")).startsWith("큰 결과\n(지난 질문에서 받은 결과의 요약만 남김")
+                && String.valueOf(h.get(4).get("content")).contains("project_backup") && ContextFit.memo(h.get(0)).isEmpty());
+
+        int[] e = ContextFit.exceeded("HTTP 400: {\"error\":{\"code\":400,\"message\":\"the request exceeds the available "
+                + "context size, try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":16400,\"n_ctx\":16384}}");
+        check("오류 해석: llama.cpp 컨텍스트 초과", e != null && e[0] == 16400 && e[1] == 16384);
+        check("오류 해석: 글 형식", ContextFit.exceeded("HTTP 400: the request (16400 tokens) exceeds the available "
+                + "context size (16384 tokens)")[0] == 16400);
+        check("오류 해석: 다른 오류는 아님", ContextFit.exceeded("HTTP 500: model not found") == null);
+        check("답변 몫: 16384 → 4096, 4096 → 1024", ChatAgent.replyTokens(16384) == 4096 && ChatAgent.replyTokens(4096) == 1024);
+
+        // 가짜 서버: 프롬프트(내용 글자 + 도구 정의)가 n_ctx 를 넘으면 llama.cpp 와 같은 400 오류, 아니면 짧은 답 + usage
+        String sys = a.systemPrompt(null);
+        int tools = MiniJson.stringify(a.toolDefinitions()).length();
+        int nCtx = sys.length() + tools + 9000;
+        int[] seen = new int[3]; // 거절, 성공, 받은 프롬프트 최대
+        String[] lastBody = {""};
+        com.sun.net.httpserver.HttpServer srv = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/v1/chat/completions", x -> {
+            lastBody[0] = new String(x.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = (Map<String, Object>) MiniJson.parse(lastBody[0]);
+            @SuppressWarnings("unchecked")
+            long n = ContextFit.size((List<Map<String, Object>>) body.get("messages"))
+                    + (body.get("tools") == null ? 0 : MiniJson.stringify(body.get("tools")).length());
+            byte[] out;
+            if (n + ((Number) body.get("max_tokens")).longValue() > nCtx) {
+                seen[0]++;
+                out = ("{\"error\":{\"code\":400,\"message\":\"the request exceeds the available context size\","
+                        + "\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":" + n + ",\"n_ctx\":" + nCtx + "}}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                x.sendResponseHeaders(400, out.length);
+            } else {
+                seen[1]++;
+                seen[2] = (int) Math.max(seen[2], n);
+                out = ("data: {\"choices\":[{\"delta\":{\"content\":\"답입니다\"}}]}\n\n"
+                        + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":" + n + "}}\n\ndata: [DONE]\n\n")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                x.sendResponseHeaders(200, out.length);
+            }
+            x.getResponseBody().write(out);
+            x.close();
+        });
+        srv.start();
+        try {
+            LlmClient client = new LlmClient("http://127.0.0.1:" + srv.getAddress().getPort(), "");
+            // 설정의 컨텍스트가 서버보다 크게 잡힌 상황(서버가 알려 준 n_ctx 로 고쳐야 함)
+            ChatAgent agent = new ChatAgent(client, a, "", sys, nCtx * 3, 0.2);
+            List<String> notices = new java.util.ArrayList<>();
+            ChatAgent.Listener quiet = new ChatAgent.Listener() {
+                public void onReasoning(String t) { }
+                public void onToken(String t) { }
+                public void onTool(String n, Object ar) { }
+                public void onToolResult(String n, String s) { }
+                public void onNotice(String t) { notices.add(t); }
+            };
+            // 지난 대화 되살리기: 도구 호출(이름 · 인자) + 결과 요약 + 다시 조회 안내 + 답
+            agent.restore(List.<String[]>of(new String[]{"USB 꽂은 적 있어?", "네, SanDisk 를 22:28 에 꽂았습니다."}),
+                    List.of(List.<String[]>of(new String[]{"search_artifacts", "{\"type\":\"device_attached\"}", "일치 1건"})));
+            List<Map<String, Object>> past = agent.history();
+            check("되살리기: 질문 → 도구 호출 → 결과 요약 → 답", past.size() == 5
+                    && MiniJson.stringify(past.get(2).get("tool_calls")).contains("device_attached")
+                    && String.valueOf(past.get(3).get("content")).startsWith("일치 1건\n(지난 질문에서 받은 결과의 요약만 남김")
+                    && String.valueOf(past.get(4).get("content")).contains("SanDisk"));
+            agent.reset();
+            String[] qs = {"메가에서 뭐 받고 그 전후로 뭐 했어?", "기록 삭제 정황 있어?", "3월 11일 밤에 뭐 했어?",
+                "ccleaner 검색 기록 보여줘", "메가에서 받은 파일 다시 정리해줘", "3월 11일 밤 기록 다시 보여줘",
+                "기록 삭제 정황 다시 정리해줘", "구글에서 뭐 검색했어?"};
+            int done = 0;
+            for (String q : qs) {
+                if (agent.ask(q, false, quiet) == ChatAgent.Outcome.DONE) {
+                    done++;
+                }
+            }
+            check("컨텍스트 초과: 서버가 거절하면 줄여서 다시 보냄 (최대 " + seen[2] + "/" + nCtx + ")", seen[0] >= 1
+                    && notices.stream().anyMatch(t -> t.contains("줄여 다시")));
+            check("컨텍스트 초과: 질문이 모두 답을 받음 (" + done + "/" + qs.length + ")", done == qs.length);
+            check("컨텍스트 초과: 8번째 질문에도 첫 질문이 남아 있음", lastBody[0].contains("메가에서 뭐 받고"));
+            check("컨텍스트 초과: 한 번 배운 뒤로는 거절 없음 (거절 " + seen[0] + "번)", seen[0] <= 2);
+        } finally {
+            srv.stop(0);
         }
     }
 
@@ -228,6 +392,8 @@ public final class SelfTest {
         check("주제 질문 → 의미 검색 선조회", a.prefetch("파일 지우는 프로그램 썼어?").stream()
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("요약 질문 → 의미 검색 안 함", a.prefetch("전체 활동을 요약해줘").isEmpty());
+        check("앞 대화를 가리키면 RAG 선조회 안 함", !hasCall(a.prefetch("아까 그거 정확한 시각 다시 확인해줘"), "semantic_search", "")
+                && hasCall(a.prefetch("파일 지우는 프로그램 썼어?"), "semantic_search", ""));
         check("'PC 정리 프로그램' 은 주제 질문", a.prefetch("PC 정리 프로그램 받은 적 있어?").stream()
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("'검색어를 정리해줘' 는 의미 검색 대신 검색어 모아 보기",

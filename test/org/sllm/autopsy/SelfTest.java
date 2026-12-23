@@ -109,6 +109,7 @@ public final class SelfTest {
 
         semantic(a);
         others();
+        crossRules();
         ranking();
         kinds();
 
@@ -703,6 +704,56 @@ public final class SelfTest {
         check("근거: 답에 나온 검색어마다 한 행, 검색어 순위 차례로", ev.size() == 2
                 && ev.get(0).label.equals("Web Search") && ev.get(0).text.contains("ccleaner 사용법"));
         a.resetEvidence();
+    }
+
+    /** 여러 아티팩트를 엮는 룰: USB 연결 + 다른 드라이브 열람, 받아서 실행, 정리 도구 + 웹 기록 공백. */
+    private static void crossRules() {
+        List<WebRecord> w = new ArrayList<>();
+        long id = 900;
+        for (int d = 1; d <= 10; d++) {
+            w.add(rec(WebRecord.Kind.HISTORY, at(3, d, 9, 0), "https://www.naver.com/", "NAVER", id++));
+        }
+        for (int d = 13; d <= 15; d++) {
+            w.add(rec(WebRecord.Kind.HISTORY, at(3, d, 9, 0), "https://www.naver.com/", "NAVER", id++));
+        }
+        w.add(rec(WebRecord.Kind.DOWNLOAD, at(3, 11, 22, 20), "https://download.bleachbit.org/BleachBit-4.6.0-setup.exe",
+                "C:\\Users\\kim\\Downloads\\BleachBit-4.6.0-setup.exe", id++));
+        w.add(rec(WebRecord.Kind.DOWNLOAD, at(3, 10, 10, 0), "https://example.com/report.pdf",
+                "C:\\Users\\kim\\Downloads\\report.pdf", id++));
+        List<CaseRecord> o = new ArrayList<>();
+        o.add(other("TSK_DEVICE_ATTACHED", "USB Device Attached", at(3, 11, 21, 0), "Device Make", "SanDisk Cruzer",
+                "C:/Windows/System32/config/SYSTEM", 950));
+        o.add(other("TSK_RECENT_OBJECT", "Recent Documents", at(3, 11, 21, 10), "Path", "E:\\기밀\\설계.docx",
+                "C:/Users/kim/NTUSER.DAT", 951));
+        o.add(other("TSK_RECENT_OBJECT", "Recent Documents", at(3, 11, 21, 20), "Path", "C:\\Users\\kim\\메모.txt",
+                "C:/Users/kim/NTUSER.DAT", 952));
+        o.add(other("TSK_RECENT_OBJECT", "Recent Documents", at(3, 12, 15, 0), "Path", "E:\\나중.docx",
+                "C:/Users/kim/NTUSER.DAT", 953));
+        o.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 22, 31), "Program Name", "BLEACHBIT-4.6.0-SETUP.EXE",
+                "C:/Windows/Prefetch/BLEACHBIT-4.6.0-SETUP.EXE-11.pf", 954));
+        o.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 23, 0), "Program Name", "BLEACHBIT.EXE",
+                "C:/Windows/Prefetch/BLEACHBIT.EXE-22.pf", 955));
+        BrowsingAnalysis a = new BrowsingAnalysis(w, o, KST);
+        String rep = a.report();
+        check("SYS-002 USB 연결 후 다른 드라이브 열람", rep.contains("SYS-002") && rep.contains("E:\\기밀\\설계.docx")
+                && !rep.contains("메모.txt") && !rep.contains("나중.docx"));
+        check("SYS-003 받은 실행 파일을 실행(정리 도구면 중)", rep.contains("SYS-003")
+                && rep.contains("BleachBit-4.6.0-setup.exe") && rep.contains("11분 뒤") && rep.contains("← 정리 도구"));
+        check("SYS-004 정리 도구 실행이 웹 기록 공백 안", rep.contains("SYS-004") && rep.contains("BLEACHBIT.EXE 실행 — 웹 기록 공백"));
+        a.runTool("get_findings", "{}");
+        check("룰 근거 행이 근거 아티팩트로 이어짐", a.evidence("21:10 에 E:\\기밀\\설계.docx 를 열었습니다").stream()
+                .anyMatch(e -> e.artifactId == 951));
+
+        // 정리 도구를 돌리기 전의 웹 기록이 아예 없으면(다른 아티팩트는 그 전부터) '상'
+        List<WebRecord> late = new ArrayList<>();
+        late.add(rec(WebRecord.Kind.HISTORY, at(3, 12, 9, 0), "https://www.naver.com/", "NAVER", 990));
+        List<CaseRecord> o2 = new ArrayList<>();
+        o2.add(other("TSK_PROG_RUN", "Run Programs", at(3, 1, 9, 0), "Program Name", "NOTEPAD.EXE", "x.pf", 991));
+        o2.add(other("TSK_PROG_RUN", "Run Programs", at(3, 11, 23, 0), "Program Name", "CCLEANER64.EXE", "y.pf", 992));
+        String rep2 = new BrowsingAnalysis(late, o2, KST).report();
+        check("SYS-004 실행 전 웹 기록이 없으면 '상' 으로 맨 앞", rep2.contains("[상] 정리 도구 실행과 웹 기록 공백")
+                && rep2.contains("그 전의 웹 기록이 하나도 없음") && rep2.indexOf("SYS-004") < rep2.indexOf("SYS-001"));
+        check("엮을 것이 없으면 룰 없음", !new BrowsingAnalysis(sample(), KST).report().contains("SYS-00"));
     }
 
     private static List<CaseRecord> otherSample() {

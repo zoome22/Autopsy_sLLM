@@ -39,14 +39,22 @@ final class BrowsingAnalysis {
         final String detail;
         final List<String> evidence;
         final String alternative;
+        /** 근거가 된 행. get_findings 로 보여 주면 답변의 근거 아티팩트로 이어진다. */
+        final List<Object> rows;
 
         Finding(String id, String severity, String title, String detail, List<String> evidence, String alternative) {
+            this(id, severity, title, detail, evidence, alternative, Collections.emptyList());
+        }
+
+        Finding(String id, String severity, String title, String detail, List<String> evidence, String alternative,
+                List<Object> rows) {
             this.id = id;
             this.severity = severity;
             this.title = title;
             this.detail = detail;
             this.evidence = evidence;
             this.alternative = alternative;
+            this.rows = rows;
         }
     }
 
@@ -111,6 +119,12 @@ final class BrowsingAnalysis {
                     + "건 · 쿠키 전용 " + digest.missingCookieTotal + "건", ev,
                     "다운로드 출처는 리디렉션된 CDN 주소, 쿠키는 서드파티가 대부분이라 정상적으로도 대량 발생한다."));
         }
+        // 여러 아티팩트를 엮는 룰: USB 연결 + 다른 드라이브 열람, 받아서 실행, 정리 도구 + 웹 기록 공백
+        for (CrossRules.Hit h : new CrossRules(records, others.records, digest::time).run()) {
+            findings.add(new Finding(h.id, h.severity, h.title, h.detail, h.evidence, h.alternative, h.rows));
+        }
+        // 확인 우선순위(상 → 중 → 하) 차례로
+        findings.sort(Comparator.comparingInt(f -> "상중하".indexOf(f.severity)));
     }
 
     /** 어휘가 걸린 기록의 시각 · 종류 · 값(최대 8건). */
@@ -820,6 +834,7 @@ final class BrowsingAnalysis {
             case "search_terms":
                 return searchTerms(args);
             case "get_findings":
+                findings.forEach(f -> f.rows.forEach(this::show));
                 return clip(report() + "\n" + digest.detectionMaterial(), TOOL_RESULT_LIMIT);
             case "semantic_search":
                 return semanticSearch(args);

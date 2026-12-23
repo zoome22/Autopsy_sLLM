@@ -104,15 +104,37 @@ final class ChatAgent {
     }
 
     /**
-     * 저장해 둔 대화를 이어 간다: 질문과 답만 기록에 되살린다(도구 결과는 답에 이미 담겨 있다).
-     * 컨텍스트가 모자라면 다음 질문 때 오래된 것부터 줄어든다.
+     * 저장해 둔 대화를 이어 간다. 질문마다 그때 부른 도구(이름 · 인자)와 결과 요약 한 줄, 그리고 답을 되살린다.
+     * 결과 원문은 넣지 않는다: 정확한 값이 필요하면 모델이 같은 도구를 다시 부르게 한다(코드 조회는 빠르고 결정론적).
+     *
+     * @param questionAnswer {질문, 답}
+     * @param calls          질문마다 {도구 이름, 인자 JSON, 결과 요약}. null 이거나 짧으면 도구 없이 되살린다
      */
-    synchronized void restore(List<String[]> questionAnswer) {
+    synchronized void restore(List<String[]> questionAnswer, List<List<String[]>> calls) {
         reset();
-        for (String[] qa : questionAnswer) {
+        for (int t = 0; t < questionAnswer.size(); t++) {
+            String[] qa = questionAnswer.get(t);
             messages.add(MiniJson.obj("role", "user", "content", qa[0]));
+            List<String[]> c = calls == null || t >= calls.size() ? List.of() : calls.get(t);
+            if (!c.isEmpty()) {
+                List<Object> callList = new ArrayList<>();
+                for (int i = 0; i < c.size(); i++) {
+                    callList.add(MiniJson.obj("id", "past_" + t + "_" + i, "type", "function",
+                            "function", MiniJson.obj("name", c.get(i)[0], "arguments", c.get(i)[1].isEmpty() ? "{}" : c.get(i)[1])));
+                }
+                messages.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", callList));
+                for (int i = 0; i < c.size(); i++) {
+                    messages.add(MiniJson.obj("role", "tool", "tool_call_id", "past_" + t + "_" + i,
+                            "content", ContextFit.pastResult(c.get(i)[2])));
+                }
+            }
             messages.add(MiniJson.obj("role", "assistant", "content", qa[1]));
         }
+    }
+
+    /** 지금 대화 기록의 사본(시험용). */
+    synchronized List<Map<String, Object>> history() {
+        return new ArrayList<>(messages);
     }
 
     /** 질문 하나를 처리한다. 실패 · 취소한 턴은 기록에서 되돌린다. thinking=false 면 생각 단계를 끈다. */

@@ -42,7 +42,7 @@ final class ConversationStore implements AutoCloseable {
         }
     }
 
-    /** 질문 하나. tools 는 {화면 줄, 결과 요약}. */
+    /** 질문 하나. tools 는 {화면 줄, 결과 요약, 도구 이름, 인자 JSON}(뒤 둘은 다시 조회할 때 쓴다). */
     static final class Turn {
         final String question;
         final String answer;
@@ -222,9 +222,13 @@ final class ConversationStore implements AutoCloseable {
     private static String toolsJson(List<String[]> tools) {
         List<Object> l = new ArrayList<>();
         for (String[] t : tools) {
-            l.add(MiniJson.obj("line", t[0], "result", t.length > 1 && t[1] != null ? t[1] : ""));
+            l.add(MiniJson.obj("line", t[0], "result", at(t, 1), "name", at(t, 2), "args", at(t, 3)));
         }
         return MiniJson.stringify(l);
+    }
+
+    private static String at(String[] a, int i) {
+        return a.length > i && a[i] != null ? a[i] : "";
     }
 
     private static String evidenceJson(List<Evidence.Item> items) {
@@ -241,7 +245,8 @@ final class ConversationStore implements AutoCloseable {
         for (Object o : list(json)) {
             if (o instanceof Map) {
                 Map<String, Object> m = (Map<String, Object>) o;
-                out.add(new String[]{String.valueOf(m.get("line")), String.valueOf(m.getOrDefault("result", ""))});
+                out.add(new String[]{String.valueOf(m.get("line")), String.valueOf(m.getOrDefault("result", "")),
+                    String.valueOf(m.getOrDefault("name", "")), String.valueOf(m.getOrDefault("args", ""))});
             }
         }
         return out;

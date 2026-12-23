@@ -145,7 +145,7 @@ public final class SelfTest {
             id = s.create(7, "image.E01", 1000);
             s.create(7, "image.E01", 1500); // 질문 없는 대화는 목록에 안 나옴
             s.add(id, new ConversationStore.Turn("메가에서 뭐 받았어?", "mega.nz 에서 project_backup.zip 을 받았습니다.",
-                    List.<String[]>of(new String[]{"🔎 사이트 기록 모으기 · mega.nz", "다운로드 1건"}),
+                    List.<String[]>of(new String[]{"🔎 사이트 기록 모으기 · mega.nz", "다운로드 1건", "host_activity", "{\"host\":\"mega.nz\"}"}),
                     List.of(new Evidence.Item(101, 1710161400000L, "Web Downloads", "project_backup.zip")), "qwen", 1000, 2000));
             s.add(id, new ConversationStore.Turn("그 전후로 뭐 했어?", "21:50 에 \"ccleaner\" 를 검색했습니다.\n줄바꿈",
                     List.of(), List.of(), "qwen", 3000, 4000));
@@ -160,6 +160,8 @@ public final class SelfTest {
             List<ConversationStore.Turn> t = s.turns(id);
             check("대화 DB: 다시 열어도 질문 · 답이 순서대로", t.size() == 2 && t.get(1).answer.contains("\"ccleaner\"")
                     && t.get(1).answer.endsWith("줄바꿈"));
+            check("대화 DB: 도구 이름 · 인자도 저장(다시 조회용)", t.get(0).tools.get(0)[2].equals("host_activity")
+                    && t.get(0).tools.get(0)[3].contains("mega.nz"));
             check("대화 DB: 도구 줄 · 근거 아티팩트 ID 도 저장", t.get(0).tools.get(0)[1].equals("다운로드 1건")
                     && t.get(0).evidence.get(0).artifactId == 101 && t.get(0).evidence.get(0).label.equals("Web Downloads"));
             s.delete(id);
@@ -201,9 +203,10 @@ public final class SelfTest {
         h.add(MiniJson.obj("role", "assistant", "content", "첫 답: mega.nz 에서 project_backup.zip 을 받음"));
         h.add(MiniJson.obj("role", "user", "content", "두 번째 질문"));
         int t2 = ContextFit.fit(h, 5, 1000, 0);
-        check("맞추기: 지난 질문의 도구 결과만 빼고 질문 · 답은 남김", t2 == 3 && h.size() == 4
-                && "첫 질문".equals(h.get(1).get("content")) && String.valueOf(h.get(2).get("content")).contains("project_backup")
-                && ContextFit.memo(h.get(0)).isEmpty());
+        check("맞추기: 지난 질문의 도구 결과는 요약 한 줄 + 다시 조회 안내로, 호출 · 질문 · 답은 남김", t2 == 5 && h.size() == 6
+                && "첫 질문".equals(h.get(1).get("content")) && h.get(2).get("tool_calls") != null
+                && String.valueOf(h.get(3).get("content")).startsWith("큰 결과\n(지난 질문에서 받은 결과의 요약만 남김")
+                && String.valueOf(h.get(4).get("content")).contains("project_backup") && ContextFit.memo(h.get(0)).isEmpty());
 
         int[] e = ContextFit.exceeded("HTTP 400: {\"error\":{\"code\":400,\"message\":\"the request exceeds the available "
                 + "context size, try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":16400,\"n_ctx\":16384}}");
@@ -259,6 +262,15 @@ public final class SelfTest {
                 public void onToolResult(String n, String s) { }
                 public void onNotice(String t) { notices.add(t); }
             };
+            // 지난 대화 되살리기: 도구 호출(이름 · 인자) + 결과 요약 + 다시 조회 안내 + 답
+            agent.restore(List.<String[]>of(new String[]{"USB 꽂은 적 있어?", "네, SanDisk 를 22:28 에 꽂았습니다."}),
+                    List.of(List.<String[]>of(new String[]{"search_artifacts", "{\"type\":\"device_attached\"}", "일치 1건"})));
+            List<Map<String, Object>> past = agent.history();
+            check("되살리기: 질문 → 도구 호출 → 결과 요약 → 답", past.size() == 5
+                    && MiniJson.stringify(past.get(2).get("tool_calls")).contains("device_attached")
+                    && String.valueOf(past.get(3).get("content")).startsWith("일치 1건\n(지난 질문에서 받은 결과의 요약만 남김")
+                    && String.valueOf(past.get(4).get("content")).contains("SanDisk"));
+            agent.reset();
             String[] qs = {"메가에서 뭐 받고 그 전후로 뭐 했어?", "기록 삭제 정황 있어?", "3월 11일 밤에 뭐 했어?",
                 "ccleaner 검색 기록 보여줘", "메가에서 받은 파일 다시 정리해줘", "3월 11일 밤 기록 다시 보여줘",
                 "기록 삭제 정황 다시 정리해줘", "구글에서 뭐 검색했어?"};
@@ -380,6 +392,8 @@ public final class SelfTest {
         check("주제 질문 → 의미 검색 선조회", a.prefetch("파일 지우는 프로그램 썼어?").stream()
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("요약 질문 → 의미 검색 안 함", a.prefetch("전체 활동을 요약해줘").isEmpty());
+        check("앞 대화를 가리키면 RAG 선조회 안 함", !hasCall(a.prefetch("아까 그거 정확한 시각 다시 확인해줘"), "semantic_search", "")
+                && hasCall(a.prefetch("파일 지우는 프로그램 썼어?"), "semantic_search", ""));
         check("'PC 정리 프로그램' 은 주제 질문", a.prefetch("PC 정리 프로그램 받은 적 있어?").stream()
                 .anyMatch(c -> c[0].equals("semantic_search")));
         check("'검색어를 정리해줘' 는 의미 검색 대신 검색어 모아 보기",

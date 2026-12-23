@@ -9,7 +9,8 @@ import java.util.regex.Pattern;
  * 요청이 모델 컨텍스트에 들어가게 대화 기록을 줄인다. 글자 수로 재고(토큰 환산은 호출자가), 지난 대화는 버리지 않고
  * 덜 중요한 것부터 줄인다.
  * <ol>
- * <li>지난 질문의 도구 호출 · 결과를 뺀다(오래된 질문부터). 찾은 내용은 그 질문의 답에 이미 있다.</li>
+ * <li>지난 질문의 도구 결과를 요약 한 줄로 줄인다(오래된 질문부터). 호출(이름 · 인자)은 남겨, 정확한 값이 필요하면
+ * 모델이 같은 도구를 다시 부르게 한다. 찾은 내용은 그 질문의 답에도 있다.</li>
  * <li>지난 답이 길면 앞부분만 남긴다.</li>
  * <li>그래도 넘치면 가장 오래된 질문과 답을 한 줄로 접어 시스템 프롬프트 끝의 '앞선 대화 요약' 에 옮긴다.</li>
  * <li>이번 질문에서 앞서 받은 도구 결과를 머리 몇 줄로 줄인다(가장 최근 조회는 그대로).</li>
@@ -33,6 +34,12 @@ final class ContextFit {
             + "가리키면 참고하되, 시각 · 건수는 도구로 다시 확인하세요]\n";
 
     private ContextFit() {
+    }
+
+    /** 지난 질문의 도구 결과 자리에 남기는 글: 그때의 결과 요약 + 다시 조회하라는 안내. */
+    static String pastResult(String summary) {
+        String s = summary == null ? "" : summary.trim();
+        return (s.isEmpty() ? "" : s + "\n") + "(지난 질문에서 받은 결과의 요약만 남김 — 정확한 시각 · 건수 · 값이 필요하면 같은 도구를 다시 부르세요)";
     }
 
     /** 메시지 하나의 크기(글자). */
@@ -63,14 +70,19 @@ final class ContextFit {
      */
     static int fit(List<Map<String, Object>> msgs, int turnStart, long budget, long extra) {
         long total = size(msgs) + extra;
-        // 1) 지난 질문의 도구 호출 · 결과를 뺀다(오래된 질문부터)
+        // 1) 지난 질문의 도구 결과를 첫 줄(요약)만 남긴다(오래된 질문부터). 호출(이름 · 인자)은 남겨 다시 부를 수 있게
         for (int i = 1; i < turnStart && total > budget; i++) {
             Map<String, Object> m = msgs.get(i);
-            if ("tool".equals(m.get("role")) || ("assistant".equals(m.get("role")) && m.get("tool_calls") != null)) {
-                total -= size(m);
-                msgs.remove(i);
-                turnStart--;
-                i--;
+            if ("tool".equals(m.get("role")) && m.get("content") instanceof String) {
+                String c = (String) m.get("content");
+                if (c.contains("(지난 질문에서 받은 결과의 요약만 남김")) {
+                    continue;
+                }
+                String t = pastResult(clipAt(oneLine(firstLine(c)), 200));
+                if (t.length() < c.length()) {
+                    m.put("content", t);
+                    total -= c.length() - t.length();
+                }
             }
         }
         // 2) 지난 답이 길면 앞부분만(오래된 것부터)
@@ -92,8 +104,17 @@ final class ContextFit {
                 end++;
             }
             StringBuilder line = new StringBuilder();
+            java.util.Set<String> used = new java.util.LinkedHashSet<>();
             for (int i = 1; i < end; i++) {
                 Map<String, Object> m = msgs.get(i);
+                if (m.get("tool_calls") instanceof List) {
+                    for (Object c : (List<?>) m.get("tool_calls")) {
+                        Object fn = c instanceof Map ? ((Map<?, ?>) c).get("function") : null;
+                        if (fn instanceof Map && ((Map<?, ?>) fn).get("name") != null) {
+                            used.add(String.valueOf(((Map<?, ?>) fn).get("name")));
+                        }
+                    }
+                }
                 if (m.get("content") instanceof String) {
                     String c = oneLine((String) m.get("content"));
                     if ("user".equals(m.get("role"))) {
@@ -102,6 +123,9 @@ final class ContextFit {
                         line.append(" → 답: ").append(clipAt(c, 300));
                     }
                 }
+            }
+            if (!used.isEmpty() && line.length() > 0) {
+                line.append(" (조회: ").append(String.join(", ", used)).append(")");
             }
             for (int i = 1; i < end; i++) {
                 total -= size(msgs.get(1));
@@ -185,6 +209,12 @@ final class ContextFit {
         String t = nl < 0 ? s.substring(0, at) : s.substring(0, at) + MEMO_HEAD + memo.substring(nl + 1);
         system.put("content", t);
         return s.length() - t.length();
+    }
+
+    private static String firstLine(String s) {
+        String t = s.trim();
+        int nl = t.indexOf('\n');
+        return nl < 0 ? t : t.substring(0, nl);
     }
 
     private static String oneLine(String s) {

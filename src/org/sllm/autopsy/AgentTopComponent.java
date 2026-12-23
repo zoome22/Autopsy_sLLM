@@ -743,7 +743,7 @@ public final class AgentTopComponent extends TopComponent {
                     inReasoning = false;
                     status(AMBER, "기록 조회 중…", null, null);
                     String line = "🔎 " + describeTool(name, args, data);
-                    turnTools.add(new String[]{line, ""});
+                    turnTools.add(new String[]{line, "", name, MiniJson.stringify(args)});
                     transcript.block(Transcript.Kind.TOOL, line);
                 });
             }
@@ -1013,8 +1013,18 @@ public final class AgentTopComponent extends TopComponent {
             }
             qa.add(new String[]{t.question, t.answer});
         }
+        List<List<String[]>> calls = new ArrayList<>();
+        for (ConversationStore.Turn t : turns) {
+            List<String[]> past = new ArrayList<>();
+            for (String[] tool : t.tools) {
+                if (tool.length > 3 && !tool[2].isEmpty()) {
+                    past.add(new String[]{tool[2], tool[3], tool[1]});
+                }
+            }
+            calls.add(past);
+        }
         if (agent != null) {
-            agent.restore(qa);
+            agent.restore(qa, calls);
         }
         if (analysis != null) {
             analysis.resetEvidence();

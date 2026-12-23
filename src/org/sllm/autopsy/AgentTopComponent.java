@@ -56,8 +56,8 @@ import org.sleuthkit.datamodel.SleuthkitCase;
 import org.sleuthkit.datamodel.TskCoreException;
 
 /**
- * 브라우저 기록 대화 분석 창. 열면 알아서 준비한다:
- * 서버 연결(필요하면 llama-server 실행) → 웹 아티팩트 읽기 · 집계 → 질문 대기.
+ * sLLM 분석 도우미 창. 열면 알아서 준비한다:
+ * 서버 연결(필요하면 llama-server 실행) → 아티팩트 읽기 · 집계 → 질문 대기.
  */
 public final class AgentTopComponent extends TopComponent {
 
@@ -142,7 +142,7 @@ public final class AgentTopComponent extends TopComponent {
     }
 
     private AgentTopComponent() {
-        setName("sLLM 브라우저 분석");
+        setName("sLLM 분석 도우미");
         setToolTipText("LLM 과 대화하며 브라우저 아티팩트를 분석합니다");
         buildUi();
     }
@@ -188,7 +188,7 @@ public final class AgentTopComponent extends TopComponent {
         Case.addEventTypeSubscriber(EnumSet.of(Case.Events.CURRENT_CASE), caseListener);
         transcript.clear();
         transcript.block(Transcript.Kind.SYSTEM,
-                "Autopsy 가 찾은 웹 기록(방문·검색어·다운로드·북마크·쿠키)을 LLM 에게 물어볼 수 있습니다.\n"
+                "Autopsy 가 찾은 아티팩트(웹 기록 · 프로그램 실행 · USB · 설치 프로그램 · 최근 문서 등)를 LLM 에게 물어볼 수 있습니다.\n"
                 + "데이터 소스에 Recent Activity 인제스트가 돌아 있어야 합니다. 자료는 기본적으로 이 PC 밖으로 나가지 않습니다.");
         loadDataSources();
         SwingUtilities.invokeLater(() -> {

@@ -495,6 +495,12 @@ public final class SelfTest {
 
         check("USB 질문 → USB 종류 선조회", hasCall(a.prefetch("USB 꽂은 적 있어?"), "search_artifacts", "device_attached"));
         check("'CCleaner 실행' → 실행 기록 + 키워드", hasCall(a.prefetch("CCleaner 실행한 적 있어?"), "search_artifacts", "ccleaner"));
+        List<String[]> latest = a.prefetch("CCleaner 실행 기록 최신순으로 5개 보여줘");
+        check("'최신순' → 최신부터 조회", hasCall(latest, "search_artifacts", "\"order\":\"desc\""));
+        check("'최근 문서' 의 '최근' 만으로는 최신순 아님",
+                !hasCall(a.prefetch("최근 문서랑 CCleaner 실행 기록 보여줘"), "search_artifacts", "desc"));
+        check("날짜가 있으면 그 종류도 그날만", hasCall(a.prefetch("3월 11일에 실행한 프로그램"), "search_artifacts",
+                "2024-03-11 00:00"));
         check("기타 아티팩트가 있으면 날짜 질문은 timeline",
                 hasCall(a.prefetch("3월 11일 밤에 뭐 했어?"), "timeline", "2024-03-11 18:00"));
 

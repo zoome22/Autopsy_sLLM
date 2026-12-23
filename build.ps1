@@ -186,8 +186,8 @@ $manifestLines = @(
     "OpenIDE-Module: $cnb",
     "OpenIDE-Module-Specification-Version: $Version",
     'OpenIDE-Module-Implementation-Version: 1',
-    'OpenIDE-Module-Name: sLLM Browser Agent',
-    'OpenIDE-Module-Short-Description: Chat with an LLM about browser artifacts (OpenAI-compatible server)',
+    'OpenIDE-Module-Name: sLLM Analysis Assistant',
+    'OpenIDE-Module-Short-Description: Chat with a local LLM about Autopsy case artifacts (OpenAI-compatible server)',
     'OpenIDE-Module-Display-Category: Autopsy',
     'OpenIDE-Module-Layer: org/sllm/autopsy/layer.xml',
     'OpenIDE-Module-Public-Packages: -',
@@ -219,7 +219,7 @@ $infoXml = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE module PUBLIC "-//NetBeans//DTD Autoupdate Module Info 2.5//EN" "http://www.netbeans.org/dtds/autoupdate-info-2_5.dtd">
 <module codenamebase="$cnb" distribution="" downloadsize="$jarSize" homepage="" moduleauthor="" needsrestart="false" releasedate="$(Get-Date -Format 'yyyy/MM/dd')">
-  <manifest AutoUpdate-Show-In-Client="true" OpenIDE-Module="$cnb" OpenIDE-Module-Display-Category="Autopsy" OpenIDE-Module-Implementation-Version="1" OpenIDE-Module-Java-Dependencies="$(& $esc 'Java > 17')" OpenIDE-Module-Module-Dependencies="$(& $esc $deps)" OpenIDE-Module-Name="sLLM Browser Agent" OpenIDE-Module-Short-Description="Chat with an LLM about browser artifacts (OpenAI-compatible server)" OpenIDE-Module-Specification-Version="$Version"/>
+  <manifest AutoUpdate-Show-In-Client="true" OpenIDE-Module="$cnb" OpenIDE-Module-Display-Category="Autopsy" OpenIDE-Module-Implementation-Version="1" OpenIDE-Module-Java-Dependencies="$(& $esc 'Java > 17')" OpenIDE-Module-Module-Dependencies="$(& $esc $deps)" OpenIDE-Module-Name="sLLM Analysis Assistant" OpenIDE-Module-Short-Description="Chat with a local LLM about Autopsy case artifacts (OpenAI-compatible server)" OpenIDE-Module-Specification-Version="$Version"/>
 </module>
 "@
 $configXml = @"
@@ -286,5 +286,5 @@ public static class SllmCrc32 {
     $track = Join-Path $UserDir 'update_tracking\org-sllm-autopsy.xml'
     New-Item -ItemType Directory -Force (Split-Path $track) | Out-Null
     [IO.File]::WriteAllText($track, ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
-    Write-Host "설치: $UserDir  → Autopsy 를 켜고 케이스를 연 뒤 Tools > sLLM 브라우저 분석"
+    Write-Host "설치: $UserDir  → Autopsy 를 켜고 케이스를 연 뒤 Tools > sLLM 분석 도우미"
 }

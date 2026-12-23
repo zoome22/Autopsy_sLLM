@@ -23,7 +23,7 @@ Autopsy 케이스의 아티팩트(웹 기록 · 프로그램 실행 · USB · �
 
 1. [Releases](https://github.com/zoome22/Autopsy_sLLM/releases/latest) 에서 `org-sllm-autopsy.nbm` 을 받아
    Autopsy **Tools › Plugins › Downloaded › Add Plugins** 로 설치
-2. 케이스를 열고 **Tools › sLLM 브라우저 분석** → **⚙ 연결 설정**에서 모델 폴더를 고릅니다.
+2. 케이스를 열고 **Tools › sLLM 분석 도우미** → **⚙ 연결 설정**에서 모델 폴더를 고릅니다.
    **모델 다운로드…** 에 [Hugging Face GGUF 링크](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/main/Qwen3.5-4B-Q4_K_M.gguf)를 붙여넣으면 바로 받습니다.
 3. 상단 **모델** 목록에서 모델을 고릅니다.
 

@@ -233,7 +233,7 @@ final class BrowsingAnalysis {
     // ------------------------------------------------------------ 지시문
 
     static final String DEFAULT_PROMPT =
-            "당신은 디지털 포렌식 분석관을 돕는 브라우저 기록 분석 도우미입니다.\n"
+            "당신은 디지털 포렌식 분석관을 돕는 케이스 아티팩트 분석 도우미입니다.\n"
             + "아래 [집계]는 사건 이미지에서 Autopsy 가 추출한 브라우저 아티팩트(방문 기록·검색어·다운로드·쿠키·북마크)를 "
             + "코드가 미리 계산한 결과입니다. 보유 자료: {inventory}. 시각은 모두 {zone} 기준입니다.\n"
             + "\n"
@@ -306,6 +306,9 @@ final class BrowsingAnalysis {
             "요약|정리\\s*해|전체|통계|가장|많이|순위|몇\\s*건|몇\\s*번|안녕|고마|감사");
     /** 앞 대화를 가리키는 말. 글자 그대로 RAG 로 찾으면 엉뚱하므로 선조회하지 않고 모델이 앞 대화의 조회를 다시 부르게 둔다. */
     private static final Pattern Q_BACKREF = Pattern.compile("아까|방금|앞에서|위에서|그거|그것|그건|그게|말한|말했던|얘기한");
+    /** 최신 기록부터 보라는 말. "최근 문서" 의 "최근" 은 종류 이름이라 뺀다. */
+    private static final Pattern Q_NEWEST = Pattern.compile(
+            "최신|최근\\s*순|가장\\s*최근|제일\\s*최근|최근(에|에\\s*한|\\s*것|\\s*거)|마지막|늦게|latest|newest");
     private static final Pattern Q_AROUND = Pattern.compile("전후|앞뒤|전에|후에|이전|이후|직전|직후|다음에|그\\s*다음|그러고|하고\\s*나서");
 
     /**
@@ -375,15 +378,26 @@ final class BrowsingAnalysis {
                     "time_from", d + " " + hours[0], "time_to", d + " " + hours[1], "limit", 50))});
         }
 
-        // "USB 꽂은 적 있어?" · "CCleaner 실행했어?" — 질문에 이름이 나온 종류(+ 영문 이름이 있으면 키워드)
+        // "USB 꽂은 적 있어?" · "CCleaner 실행했어?" — 질문에 이름이 나온 종류(+ 영문 이름이 있으면 키워드).
+        // 날짜가 있으면 그날만, "최신순 · 가장 최근" 이면 최신부터(시각순 30건이면 최근 기록이 잘린다).
+        boolean newest = Q_NEWEST.matcher(q).find();
         for (String type : others.typesNamedIn(q)) {
             if (out.size() >= 4) {
                 break;
             }
+            Map<String, Object> a = MiniJson.obj("type", CaseRecord.shortType(type), "limit", 30);
             String kw = keywordFor(q, type);
-            out.add(new String[]{"search_artifacts", MiniJson.stringify(kw.isEmpty()
-                    ? MiniJson.obj("type", CaseRecord.shortType(type), "limit", 30)
-                    : MiniJson.obj("type", CaseRecord.shortType(type), "keyword", kw, "limit", 30))});
+            if (!kw.isEmpty()) {
+                a.put("keyword", kw);
+            }
+            if (!dates.isEmpty()) {
+                a.put("time_from", dates.get(0) + " " + hours[0]);
+                a.put("time_to", dates.get(0) + " " + hours[1]);
+            }
+            if (newest) {
+                a.put("order", "desc");
+            }
+            out.add(new String[]{"search_artifacts", MiniJson.stringify(a)});
         }
 
         // 도메인

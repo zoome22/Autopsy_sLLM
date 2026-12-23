@@ -47,6 +47,7 @@ public final class SelfTest {
         check("모르는 도구는 오류 문구", a.runTool("nope", "{}").contains("nope"));
 
         contextFit(a);
+        conversations();
 
         // 대화 보조
         String para = "같은 문단이 계속 반복됩니다. 이 문장은 반복 감지 시험용으로 충분히 길어야 합니다. ".repeat(12);
@@ -126,6 +127,47 @@ public final class SelfTest {
         } catch (IllegalArgumentException ex) {
             return true;
         }
+    }
+
+    /** 대화 DB: 만들기 · 저장 · 목록 · 되읽기 · 삭제 · 다시 열기. sqlite-jdbc 가 없으면 건너뜀. */
+    private static void conversations() throws Exception {
+        java.sql.Driver driver;
+        try {
+            driver = (java.sql.Driver) Class.forName("org.sqlite.JDBC").getDeclaredConstructor().newInstance();
+        } catch (ClassNotFoundException ex) {
+            System.out.println("  --   대화 DB 시험 건너뜀(sqlite-jdbc 없음)");
+            return;
+        }
+        java.io.File dir = java.nio.file.Files.createTempDirectory("sllm-conv").toFile();
+        java.io.File f = new java.io.File(dir, "sLLM" + java.io.File.separator + "conversations.db");
+        long id;
+        try (ConversationStore s = ConversationStore.open(f, driver)) {
+            id = s.create(7, "image.E01", 1000);
+            s.create(7, "image.E01", 1500); // 질문 없는 대화는 목록에 안 나옴
+            s.add(id, new ConversationStore.Turn("메가에서 뭐 받았어?", "mega.nz 에서 project_backup.zip 을 받았습니다.",
+                    List.<String[]>of(new String[]{"🔎 사이트 기록 모으기 · mega.nz", "다운로드 1건"}),
+                    List.of(new Evidence.Item(101, 1710161400000L, "Web Downloads", "project_backup.zip")), "qwen", 1000, 2000));
+            s.add(id, new ConversationStore.Turn("그 전후로 뭐 했어?", "21:50 에 \"ccleaner\" 를 검색했습니다.\n줄바꿈",
+                    List.of(), List.of(), "qwen", 3000, 4000));
+            long other = s.create(-1, "전체", 5000);
+            s.add(other, new ConversationStore.Turn("전체 요약", "요약입니다", List.of(), List.of(), "", 5000, 6000));
+            List<ConversationStore.Summary> l = s.list(7L);
+            check("대화 DB: 데이터 소스별 목록(질문 있는 대화만)", l.size() == 1 && l.get(0).turns == 2);
+            check("대화 DB: 제목은 첫 질문", "메가에서 뭐 받았어?".equals(l.get(0).title) && l.get(0).updated == 4000);
+            check("대화 DB: 전체 목록은 최근 것부터", s.list(null).size() == 2 && s.list(null).get(0).dataSource == -1);
+        }
+        try (ConversationStore s = ConversationStore.open(f, driver)) { // 다시 열어도 남아 있음
+            List<ConversationStore.Turn> t = s.turns(id);
+            check("대화 DB: 다시 열어도 질문 · 답이 순서대로", t.size() == 2 && t.get(1).answer.contains("\"ccleaner\"")
+                    && t.get(1).answer.endsWith("줄바꿈"));
+            check("대화 DB: 도구 줄 · 근거 아티팩트 ID 도 저장", t.get(0).tools.get(0)[1].equals("다운로드 1건")
+                    && t.get(0).evidence.get(0).artifactId == 101 && t.get(0).evidence.get(0).label.equals("Web Downloads"));
+            s.delete(id);
+            check("대화 DB: 삭제", s.list(7L).isEmpty() && s.turns(id).isEmpty());
+        }
+        f.delete();
+        new java.io.File(dir, "sLLM").delete();
+        dir.delete();
     }
 
     /** 컨텍스트 맞추기: 줄이는 순서 · 오류 해석 · 가짜 서버의 '컨텍스트 초과' 에서 줄여 다시 보내기. */

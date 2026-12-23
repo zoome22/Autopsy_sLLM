@@ -103,6 +103,18 @@ final class ChatAgent {
         messages.add(MiniJson.obj("role", "system", "content", system));
     }
 
+    /**
+     * 저장해 둔 대화를 이어 간다: 질문과 답만 기록에 되살린다(도구 결과는 답에 이미 담겨 있다).
+     * 컨텍스트가 모자라면 다음 질문 때 오래된 것부터 줄어든다.
+     */
+    synchronized void restore(List<String[]> questionAnswer) {
+        reset();
+        for (String[] qa : questionAnswer) {
+            messages.add(MiniJson.obj("role", "user", "content", qa[0]));
+            messages.add(MiniJson.obj("role", "assistant", "content", qa[1]));
+        }
+    }
+
     /** 질문 하나를 처리한다. 실패 · 취소한 턴은 기록에서 되돌린다. thinking=false 면 생각 단계를 끈다. */
     synchronized Outcome ask(String question, boolean thinking, Listener l) throws IOException {
         int mark = messages.size();

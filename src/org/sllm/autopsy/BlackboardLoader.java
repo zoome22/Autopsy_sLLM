@@ -20,6 +20,10 @@ final class BlackboardLoader {
     private final SleuthkitCase skCase;
     private final Long dataSourceId; // null = 전체
     private final Map<Long, String> sourcePathCache = new HashMap<>();
+    /** 쿠키 · 캐시는 수백만 건이 흔하고 분석에는 일부만 쓰여(쿠키 도메인 집계 · 교차 검증) 따로 낮게 막는다. */
+    static final int COOKIE_CACHE_MAX = 200_000;
+    /** 다 읽지 못한 종류. */
+    final List<ArtifactLoader.Cut> cuts = new ArrayList<>();
 
     BlackboardLoader(Case c, Long dataSourceId) {
         this.skCase = c.getSleuthkitCase();
@@ -40,14 +44,19 @@ final class BlackboardLoader {
     private void read(List<WebRecord> out, Consumer<String> progress, String label, ARTIFACT_TYPE type,
             WebRecord.Kind kind, int max) throws TskCoreException {
         progress.accept(label + " 읽는 중…");
-        List<BlackboardArtifact> arts = dataSourceId == null
+        List<BlackboardArtifact> all = dataSourceId == null
                 ? skCase.getBlackboardArtifacts(type)
                 : skCase.getBlackboard().getArtifacts(type.getTypeID(), dataSourceId);
-        int n = 0;
-        for (BlackboardArtifact a : arts) {
-            if (n >= max) {
-                break;
-            }
+        long total = all.size();
+        if (kind == WebRecord.Kind.COOKIE || kind == WebRecord.Kind.CACHE) {
+            max = Math.min(max, COOKIE_CACHE_MAX);
+        }
+        List<BlackboardArtifact> arts = ArtifactLoader.pick(all, max);
+        all = null; // 추린 목록만 남긴다
+        if (arts.size() < total) {
+            cuts.add(new ArtifactLoader.Cut(kind.label, arts.size(), total));
+        }
+        ArtifactLoader.eachWithAttributes(skCase, arts, label, progress, a -> {
             Map<Integer, BlackboardAttribute> at = new HashMap<>();
             for (BlackboardAttribute x : a.getAttributes()) {
                 at.putIfAbsent(x.getAttributeType().getTypeID(), x);
@@ -55,12 +64,8 @@ final class BlackboardLoader {
             WebRecord r = map(kind, a, at);
             if (r != null) {
                 out.add(r);
-                n++;
             }
-            if (n % 5000 == 0 && n > 0) {
-                progress.accept(label + " 읽는 중… " + n + "건");
-            }
-        }
+        });
     }
 
     private WebRecord map(WebRecord.Kind kind, BlackboardArtifact a, Map<Integer, BlackboardAttribute> at) {

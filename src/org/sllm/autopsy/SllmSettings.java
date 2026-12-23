@@ -32,7 +32,8 @@ final class SllmSettings {
     static final String KEY_CTX = "contextSize";
     static final String KEY_NGL = "gpuLayers";
     static final String KEY_EXTRA = "extraArgs";
-    static final String KEY_MAX_ROWS = "maxRowsPerType";
+    /** 예전 키(maxRowsPerType)는 20만이 저장돼 있어 새 기본값이 안 먹으므로 새 이름을 쓴다. */
+    static final String KEY_MAX_ROWS = "rowLimitPerType";
     static final String KEY_PROMPT = "promptFile";
     static final String KEY_SEMANTIC = "semanticSearch";
 
@@ -42,7 +43,8 @@ final class SllmSettings {
     static final int DEFAULT_PORT = 8080;
     static final double DEFAULT_TEMPERATURE = 0.2;
     static final int DEFAULT_CONTEXT = 16384;
-    static final int DEFAULT_MAX_ROWS = 200_000;
+    /** 종류별로 읽을 최대 행. 넘으면 고르게 추려 읽고 화면 · 지시문에 알린다. */
+    static final int DEFAULT_MAX_ROWS = 1_000_000;
 
     private SllmSettings() {
     }

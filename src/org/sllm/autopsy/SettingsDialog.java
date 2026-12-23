@@ -129,7 +129,7 @@ final class SettingsDialog {
                 row("GPU 레이어 -ngl (-1=자동)", ngl, null),
                 row("llama-server 추가 인자", extra, null),
                 row("temperature", temp, null),
-                row("아티팩트 종류별 최대 행", maxRows, null),
+                row("아티팩트 종류별 최대 행 (넘으면 고르게 추림)", maxRows, null),
                 row("지시문 파일 (.txt)", prompt, null),
                 semantic,
                 note("지시문 파일에는 {inventory} · {zone} · {digest} 자리표시자를 쓸 수 있습니다."));

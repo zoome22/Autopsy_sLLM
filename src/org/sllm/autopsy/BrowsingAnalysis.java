@@ -149,6 +149,19 @@ final class BrowsingAnalysis {
         return o.toString();
     }
 
+    /** 불러올 때 다 읽지 못한 종류(표시 이름 → {읽은 행, 케이스의 행}). */
+    private final Map<String, long[]> loadCuts = new LinkedHashMap<>();
+
+    /**
+     * 종류 하나를 다 읽지 못하고 고르게 추렸다. 보유 자료 · 판정 한계에 적어, 모델과 사람이 건수 · 순위를
+     * 전체 값으로 여기지 않게 한다.
+     */
+    void noteLoadCut(String label, long read, long total) {
+        loadCuts.put(label, new long[]{read, total});
+        limits.add(label + " " + total + "건 중 " + read + "건만 고르게 추려 읽었다 — 건수 · 순위 · 기간은 읽은 범위 기준이고, "
+                + "빠진 행이 있을 수 있다(설정의 '아티팩트 종류별 최대 행' 으로 늘릴 수 있음).");
+    }
+
     String inventory() {
         Map<WebRecord.Kind, Integer> n = new EnumMap<>(WebRecord.Kind.class);
         records.forEach(r -> n.merge(r.kind, 1, Integer::sum));
@@ -156,6 +169,12 @@ final class BrowsingAnalysis {
         n.forEach((k, v) -> b.append(b.length() == 0 ? "" : " · ").append(k.label).append(' ').append(v).append("건"));
         if (!others.isEmpty()) {
             b.append(b.length() == 0 ? "" : " · ").append(others.inventory());
+        }
+        if (!loadCuts.isEmpty()) {
+            b.append(" (다 읽지 못하고 추린 종류: ");
+            loadCuts.forEach((k, v) -> b.append(k).append(' ').append(v[1]).append("건 중 ").append(v[0]).append("건, "));
+            b.setLength(b.length() - 2);
+            b.append(')');
         }
         return b.length() == 0 ? "(없음)" : b.toString();
     }
@@ -573,8 +592,12 @@ final class BrowsingAnalysis {
         {"토렌트", "torrent"}, {"위키", "wikipedia"}, {"챗지피티", "chatgpt"}, {"슬랙", "slack"},
     };
 
-    /** 질문에 이름이 나온 사이트 중 자료에 있는 도메인(방문 많은 순, 최대 3개). */
-    private List<String> sitesNamedIn(String q) {
+    /**
+     * 질문에 이름이 나온 사이트 중 자료에 있는 도메인(방문 많은 순, 최대 3개). 질문에 도메인을 그대로 적었으면 그 부분은
+     * 이름으로 보지 않는다 — "news.naver.com" 의 "naver" 로 blog.naver.com 같은 다른 호스트까지 따로 조회하지 않게.
+     */
+    private List<String> sitesNamedIn(String question) {
+        String q = Q_DOMAIN.matcher(question).replaceAll(" ");
         Set<String> labels = new LinkedHashSet<>();
         for (String[] a : SITE_ALIASES) {
             if (q.contains(a[0])) {
@@ -673,7 +696,7 @@ final class BrowsingAnalysis {
                                 "time_to", MiniJson.obj("type", "string", "description",
                                         "Inclusive end, e.g. 2024-03-31 or 2024-03-01 18:00."),
                                 "order", MiniJson.obj("type", "string", "enum", MiniJson.arr("asc", "desc"),
-                                        "description", "asc = oldest first (default), desc = newest first."),
+                                        "description", "asc = oldest first, desc = newest first. Omit to sample evenly over the whole period (first and last rows included) when there are more matches than limit."),
                                 "limit", MiniJson.obj("type", "integer", "description", "Rows to return, 1-50. Default 20.")),
                         MiniJson.arr()),
                 tool("host_activity",
@@ -730,7 +753,7 @@ final class BrowsingAnalysis {
                             "time_to", MiniJson.obj("type", "string", "description",
                                     "Inclusive end, e.g. 2024-03-31 or 2024-03-01 18:00."),
                             "order", MiniJson.obj("type", "string", "enum", MiniJson.arr("asc", "desc"),
-                                    "description", "asc = oldest first (default), desc = newest first."),
+                                    "description", "asc = oldest first, desc = newest first. Omit to sample evenly over the whole period (first and last rows included) when there are more matches than limit."),
                             "limit", MiniJson.obj("type", "integer", "description", "Rows to return, 1-50. Default 20.")),
                     MiniJson.arr()));
             tools.add(tool("timeline",
@@ -863,7 +886,7 @@ final class BrowsingAnalysis {
         if ((!fromArg.isEmpty() && from == null) || (!toArg.isEmpty() && to == null)) {
             return "Error: time_from / time_to 는 2024-03-01 또는 2024-03-01 13:00 형식으로 주세요.";
         }
-        boolean desc = "desc".equalsIgnoreCase(str(args, "order"));
+        String order = str(args, "order").toLowerCase(Locale.ROOT);
         int limit = DEFAULT_LIMIT;
         Object l = args.get("limit");
         if (l instanceof Number) {
@@ -891,29 +914,15 @@ final class BrowsingAnalysis {
             }
             hits.add(r);
         }
-        if (desc) {
-            Collections.reverse(hits);
-        }
         StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
         if (hits.isEmpty()) {
             return o.append(". 조건: ").append(conditions(artifactLabel(artifact), keyword, host, fromArg, toArg))
                     .append('\n').toString();
         }
-        int shown = Math.min(hits.size(), limit);
-        o.append(" (").append(desc ? "최신순" : "시각순").append(' ').append(shown).append("건 표시)\n");
-        for (int i = 0; i < shown; i++) {
-            String line = formatRecord(i + 1, hits.get(i));
-            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
-                o.append("… 결과가 길어 ").append(i).append("건에서 잘랐습니다. 조건을 좁혀 다시 조회하세요.\n");
-                break;
-            }
-            o.append(line);
-        }
-        return o.toString();
+        return listRows(o, hits, order, limit, r -> r.time, this::formatRecord);
     }
 
     private String formatRecord(int n, WebRecord r) {
-        show(r);
         StringBuilder o = new StringBuilder();
         o.append(n).append(". [").append(r.kind.label).append("] ").append(r.time > 0 ? digest.time(r.time) : "(시각 없음)");
         if (!r.browser.isEmpty()) {
@@ -967,6 +976,10 @@ final class BrowsingAnalysis {
                 .append(hits.size()).append("종. 비슷한 것 위주의 후보이며 전부가 아닙니다. "
                         + "건수·시각은 search_records·host_activity").append(others.isEmpty() ? "" : "·search_artifacts")
                 .append(" 로 확인하세요.\n");
+        if (sem.totalDocs() > sem.size()) {
+            o.append("(색인은 서로 다른 기록 ").append(sem.totalDocs()).append("종 중 ").append(sem.size())
+                    .append("종만 고르게 추려 만들었습니다. 못 찾았다고 없다고 단정하지 마세요.)\n");
+        }
         int n = 0;
         for (SemanticIndex.Hit h : hits) {
             int[] rs = sem.rows(h.doc);
@@ -1120,7 +1133,7 @@ final class BrowsingAnalysis {
         if ((!fromArg.isEmpty() && from == null) || (!toArg.isEmpty() && to == null)) {
             return "Error: time_from / time_to 는 2024-03-01 또는 2024-03-01 13:00 형식으로 주세요.";
         }
-        boolean desc = "desc".equalsIgnoreCase(str(args, "order"));
+        String order = str(args, "order").toLowerCase(Locale.ROOT);
         int limit = limitArg(args, DEFAULT_LIMIT);
 
         List<CaseRecord> hits = new ArrayList<>();
@@ -1139,9 +1152,6 @@ final class BrowsingAnalysis {
             hits.add(r);
             perType.merge(r.label, 1, Integer::sum);
         }
-        if (desc) {
-            Collections.reverse(hits);
-        }
         StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
         if (hits.isEmpty()) {
             return o.append(". 조건: ").append(conditions(artifactLabel(typeArg), keyword, "", fromArg, toArg))
@@ -1153,18 +1163,7 @@ final class BrowsingAnalysis {
             o.setLength(o.length() - 3);
             o.append(')');
         }
-        int shown = Math.min(hits.size(), limit);
-        o.append(" — ").append(desc ? "최신순" : "시각순").append(' ').append(shown).append("건 표시\n");
-        for (int i = 0; i < shown; i++) {
-            show(hits.get(i));
-            String line = others.format(i + 1, hits.get(i));
-            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
-                o.append("… 결과가 길어 ").append(i).append("건에서 잘랐습니다. 조건을 좁혀 다시 조회하세요.\n");
-                break;
-            }
-            o.append(line);
-        }
-        return o.toString();
+        return listRows(o, hits, order, limit, r -> r.time, others::format);
     }
 
     /**
@@ -1221,20 +1220,111 @@ final class BrowsingAnalysis {
             o.append("시각순 ").append(picked.size()).append("건 표시(많은 종류는 고르게 추림 — 자세히는 search_records · "
                     + "search_artifacts 에 시간을 좁혀 조회)\n");
         }
-        int n = 0;
-        for (Object x : picked) {
-            n++;
-            if (x instanceof CaseRecord) {
-                show(x);
-            }
-            String line = x instanceof WebRecord ? formatRecord(n, (WebRecord) x) : others.format(n, (CaseRecord) x);
-            if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
-                o.append("… 결과가 길어 ").append(n - 1).append("건에서 잘랐습니다. 시간을 좁혀 다시 조회하세요.\n");
-                break;
-            }
-            o.append(line);
+        // 결과 한도를 넘으면 건수를 줄여 다시 고른다(뒤쪽 시각이 통째로 잘려 나가지 않게)
+        String[] body = fitRows(picked, picked.size(), "even", TOOL_RESULT_LIMIT - o.length(),
+                (n, x) -> x instanceof WebRecord ? formatRecord(n, (WebRecord) x) : others.format(n, (CaseRecord) x));
+        if (Integer.parseInt(body[0]) < picked.size()) {
+            o.append("(결과가 길어 ").append(body[0]).append("건으로 고르게 줄임 — 시간을 좁혀 다시 조회하면 더 자세히)\n");
         }
-        return o.toString();
+        return o.append(body[1]).toString();
+    }
+
+    // ------------------------------------------------------------ 결과 행 고르기
+
+    /**
+     * 보여 줄 행을 고른다(hits 는 시각순). order 가 desc 면 최신부터, asc 면 처음부터 limit 건.
+     * 그 밖(지정 안 함)에는 다 보여 줄 수 없을 때 처음 · 마지막 행을 포함해 전체 기간에서 고르게 추린다 —
+     * 앞에서부터 자르면 "마지막으로 실행한 때" 같은 답이 결과에 아예 없게 된다.
+     */
+    static <T> List<T> pickRows(List<T> hits, int limit, String order) {
+        int n = hits.size();
+        int k = Math.max(0, Math.min(limit, n));
+        List<T> out = new ArrayList<>(k);
+        if ("desc".equals(order)) {
+            for (int i = 0; i < k; i++) {
+                out.add(hits.get(n - 1 - i));
+            }
+        } else if ("asc".equals(order) || k == n) {
+            out.addAll(hits.subList(0, k));
+        } else if (k == 1) {
+            out.add(hits.get(n - 1));
+        } else {
+            for (int i = 0; i < k; i++) {
+                out.add(hits.get((int) ((long) i * (n - 1) / (k - 1))));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 고른 행을 글로 만든다. budget 을 넘으면 건수를 줄여 다시 고르고, 실제로 보여 준 행만 근거 후보로 남긴다.
+     * 돌려주는 값: {보여 준 건수, 글}.
+     */
+    private <T> String[] fitRows(List<T> hits, int limit, String order, int budget,
+            java.util.function.BiFunction<Integer, T, String> fmt) {
+        int want = Math.min(limit, hits.size());
+        while (true) {
+            List<T> picked = pickRows(hits, want, order);
+            StringBuilder b = new StringBuilder();
+            int i = 0;
+            for (T x : picked) {
+                b.append(fmt.apply(++i, x));
+            }
+            if (b.length() <= budget || want <= 1) {
+                picked.forEach(this::show);
+                return new String[]{String.valueOf(picked.size()), b.length() <= budget ? b.toString()
+                        : clip(b.toString(), Math.max(0, budget - 1)) + "\n"};
+            }
+            want = Math.min(want - 1, Math.max(1, (int) (want * (double) budget / b.length())));
+        }
+    }
+
+    /** search_records · search_artifacts 의 결과: 머리글 + (다 못 보여 주면) 전체 분포 요약 + 행. */
+    private <T> String listRows(StringBuilder head, List<T> hits, String order, int limit,
+            java.util.function.ToLongFunction<T> timeOf, java.util.function.BiFunction<Integer, T, String> fmt) {
+        String spread = hits.size() > limit ? spread(hits, timeOf) : "";
+        int budget = TOOL_RESULT_LIMIT - head.length() - spread.length() - 80;
+        String[] body = fitRows(hits, limit, order, budget, fmt);
+        int shown = Integer.parseInt(body[0]);
+        String mode = shown == hits.size() ? "시각순" : "desc".equals(order) ? "최신순" : "asc".equals(order) ? "시각순 앞에서부터"
+                : "처음 · 마지막을 포함해 고르게 추린";
+        head.append(" — ").append(mode).append(' ').append(shown).append("건 표시");
+        if (shown < hits.size()) {
+            head.append(" (나머지 ").append(hits.size() - shown).append("건은 time_from · time_to 로 좁히거나 order 로 조회)");
+        }
+        return head.append('\n').append(spread).append(body[1]).toString();
+    }
+
+    /** 다 못 보여 줄 때 전체 분포: 처음 · 마지막 시각, 걸친 날 수, 건수가 많은 날. */
+    private <T> String spread(List<T> hits, java.util.function.ToLongFunction<T> timeOf) {
+        long first = 0;
+        long last = 0;
+        Map<String, Integer> days = new HashMap<>();
+        int noTime = 0;
+        for (T x : hits) {
+            long t = timeOf.applyAsLong(x);
+            if (t <= 0) {
+                noTime++;
+                continue;
+            }
+            first = first == 0 ? t : Math.min(first, t);
+            last = Math.max(last, t);
+            days.merge(digest.time(t).substring(0, 10), 1, Integer::sum);
+        }
+        StringBuilder b = new StringBuilder("전체 분포: ");
+        if (first > 0) {
+            b.append(digest.time(first)).append(" ~ ").append(digest.time(last)).append(", ").append(days.size()).append("일에 걸침");
+            List<Map.Entry<String, Integer>> top = new ArrayList<>(days.entrySet());
+            top.sort((x, y) -> y.getValue() != x.getValue().intValue() ? y.getValue() - x.getValue() : x.getKey().compareTo(y.getKey()));
+            b.append(" · 많은 날 ");
+            for (int i = 0; i < Math.min(6, top.size()); i++) {
+                b.append(i == 0 ? "" : ", ").append(top.get(i).getKey()).append(' ').append(top.get(i).getValue()).append("건");
+            }
+        }
+        if (noTime > 0) {
+            b.append(first > 0 ? " · " : "").append("시각 없음 ").append(noTime).append("건");
+        }
+        return b.append('\n').toString();
     }
 
     private String hostActivity(Map<String, Object> args) {

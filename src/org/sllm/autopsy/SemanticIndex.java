@@ -50,8 +50,11 @@ final class SemanticIndex {
     static final String QUERY_PREFIX =
             "Instruct: Given a question about a person's activity on a computer (web browsing, programs, files, "
             + "devices, messages), retrieve matching records\nQuery: ";
-    /** 브라우저 밖 아티팩트는 종류마다 이만큼의 서로 다른 글까지만 색인한다(키워드 적중 수만 건 등으로 색인이 길어지지 않게). */
-    static final int OTHER_DOCS_PER_TYPE = 3000;
+    /**
+     * 색인할 글의 최대 수. GPU 로 초당 약 100개라 4만 개면 7분 안팎. 큰 PC 이미지는 서로 다른 글이 수십만 개라
+     * 다 색인하면 한 시간을 넘긴다. 넘으면 종류마다 몫을 나눠(적은 종류는 다, 많은 종류는 나머지를 나눠) 고르게 추린다.
+     */
+    static final int MAX_DOCS = 40_000;
     private static final int BATCH = 512;
     private static final int MAX_DOC = 200;
     private static final float MIN_SCORE = 0.3f;
@@ -61,6 +64,8 @@ final class SemanticIndex {
     private final List<String> docs = new ArrayList<>();
     private final List<String> kinds = new ArrayList<>(); // history · search · … · other
     private final int webCount;
+    /** 추리기 전 서로 다른 글의 수(추리지 않았으면 size() 와 같다). */
+    private final int totalDocs;
     private final List<int[]> rows = new ArrayList<>();
     private byte[][] vec;
     private float[] scale;
@@ -77,39 +82,71 @@ final class SemanticIndex {
      * 행 번호는 records 의 순서를 그대로 쓰고, others 의 j 번째 행은 records.size() + j 번이다.
      */
     SemanticIndex(List<WebRecord> records, List<CaseRecord> others) {
+        this(records, others, MAX_DOCS);
+    }
+
+    SemanticIndex(List<WebRecord> records, List<CaseRecord> others, int maxDocs) {
         this.webCount = records.size();
         Map<String, List<Integer>> byDoc = new LinkedHashMap<>();
         Map<String, String> kindOf = new HashMap<>();
+        Map<String, String> groupOf = new HashMap<>(); // 몫을 나눌 묶음: 웹 종류 또는 기타 아티팩트의 종류
         for (int i = 0; i < records.size(); i++) {
             String d = docText(records.get(i));
             if (d != null) {
                 byDoc.computeIfAbsent(d, k -> new ArrayList<>()).add(i);
                 kindOf.putIfAbsent(d, records.get(i).kind.key);
+                groupOf.putIfAbsent(d, records.get(i).kind.key);
             }
         }
-        Map<String, Integer> perType = new HashMap<>();
         for (int j = 0; j < others.size(); j++) {
             CaseRecord r = others.get(j);
             String d = OtherArtifacts.docText(r);
             if (d == null) {
                 continue;
             }
-            List<Integer> l = byDoc.get(d);
-            if (l == null) {
-                if (perType.merge(r.type, 1, Integer::sum) > OTHER_DOCS_PER_TYPE) {
-                    continue;
-                }
-                l = new ArrayList<>();
-                byDoc.put(d, l);
-                kindOf.put(d, "other");
-            }
-            l.add(webCount + j);
+            byDoc.computeIfAbsent(d, k -> new ArrayList<>()).add(webCount + j);
+            kindOf.putIfAbsent(d, "other");
+            groupOf.putIfAbsent(d, "other:" + r.type);
         }
+        this.totalDocs = byDoc.size();
+        java.util.Set<String> keep = byDoc.size() <= maxDocs ? null : pick(new ArrayList<>(byDoc.keySet()), groupOf, maxDocs);
         byDoc.forEach((d, l) -> {
+            if (keep != null && !keep.contains(d)) {
+                return;
+            }
             docs.add(d);
             kinds.add(kindOf.get(d));
             rows.add(l.stream().mapToInt(Integer::intValue).toArray());
         });
+    }
+
+    /**
+     * 글을 max 개로 추린다. 묶음(웹 종류 · 기타 종류)마다 몫을 나눠, 적은 묶음(검색어 · 다운로드 · USB 등)은 다 남기고
+     * 많은 묶음(방문 기록 등)은 남는 몫 안에서 시간 전체에 고르게 고른다(글은 처음 나온 시각순).
+     */
+    static java.util.Set<String> pick(List<String> ordered, Map<String, String> groupOf, int max) {
+        Map<String, List<String>> groups = new LinkedHashMap<>();
+        for (String d : ordered) {
+            groups.computeIfAbsent(groupOf.get(d), k -> new ArrayList<>()).add(d);
+        }
+        List<List<String>> bySize = new ArrayList<>(groups.values());
+        bySize.sort(java.util.Comparator.comparingInt(List::size));
+        java.util.Set<String> keep = new java.util.HashSet<>();
+        int left = max;
+        for (int g = 0; g < bySize.size(); g++) {
+            List<String> l = bySize.get(g);
+            int quota = Math.min(l.size(), left / (bySize.size() - g));
+            for (int i = 0; i < quota; i++) {
+                keep.add(l.get((int) ((long) i * l.size() / quota)));
+            }
+            left -= quota;
+        }
+        return keep;
+    }
+
+    /** 추리기 전 서로 다른 글의 수. size() 보다 크면 색인이 일부만 덮는다. */
+    int totalDocs() {
+        return totalDocs;
     }
 
     /**

@@ -566,13 +566,19 @@ public final class AgentTopComponent extends TopComponent {
     /** 케이스에서 웹 아티팩트와 그 밖의 아티팩트를 읽어 분석한다. 둘 다 없으면 null. 백그라운드 스레드용. */
     private static BrowsingAnalysis readCase(Case c, long dsKey, Consumer<String> progress) throws TskCoreException {
         Long ds = dsKey < 0 ? null : dsKey;
-        List<WebRecord> records = new BlackboardLoader(c, ds).load(progress, SllmSettings.maxRowsPerType());
-        List<CaseRecord> others = new ArtifactLoader(c, ds).load(progress, SllmSettings.maxRowsPerType());
+        BlackboardLoader web = new BlackboardLoader(c, ds);
+        ArtifactLoader other = new ArtifactLoader(c, ds);
+        List<WebRecord> records = web.load(progress, SllmSettings.maxRowsPerType());
+        List<CaseRecord> others = other.load(progress, SllmSettings.maxRowsPerType());
         if (records.isEmpty() && others.isEmpty()) {
             return null;
         }
         progress.accept("집계 · 룰 탐지 중…");
-        return new BrowsingAnalysis(records, others, TimeZoneUtils.getTimeZone().toZoneId());
+        BrowsingAnalysis a = new BrowsingAnalysis(records, others, TimeZoneUtils.getTimeZone().toZoneId());
+        List<ArtifactLoader.Cut> cuts = new ArrayList<>(web.cuts);
+        cuts.addAll(other.cuts);
+        cuts.forEach(x -> a.noteLoadCut(x.label, x.read, x.total));
+        return a;
     }
 
     /** 모델 목록을 채운다. 코드가 채우는 동안에는 선택 이벤트를 무시한다. */
@@ -721,7 +727,8 @@ public final class AgentTopComponent extends TopComponent {
                     return;
                 }
                 e.start(model, x -> { }, true);
-                semanticProgress("RAG 켜짐 (" + idx.size() + "종)");
+                semanticProgress("RAG 켜짐 (" + idx.size() + "종"
+                        + (idx.totalDocs() > idx.size() ? " — 전체 " + idx.totalDocs() + "종 중 고르게 추림" : "") + ")");
             } catch (Exception ex) {
                 detach(a, idx);
                 if (idx.cancelled()) {

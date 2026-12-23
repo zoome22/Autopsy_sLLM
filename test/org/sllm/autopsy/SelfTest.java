@@ -27,6 +27,22 @@ public final class SelfTest {
         check("HIS-002 안티포렌식 어휘(ccleaner)", report.contains("HIS-002") && report.contains("ccleaner"));
         check("HIS-003 다운로드 출처가 방문 기록에 없음(mega.nz)", report.contains("HIS-003") && report.contains("mega.nz"));
         check("인벤토리", a.inventory().contains("Web History") && a.inventory().contains("Web Downloads 2건"));
+        List<Integer> nums = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            nums.add(i);
+        }
+        check("행 고르기: 지정 없으면 처음 · 마지막 포함 고르게", BrowsingAnalysis.pickRows(nums, 5, "").equals(List.of(0, 24, 49, 74, 99)));
+        check("행 고르기: desc 는 최신부터, asc 는 처음부터", BrowsingAnalysis.pickRows(nums, 3, "desc").equals(List.of(99, 98, 97))
+                && BrowsingAnalysis.pickRows(nums, 3, "asc").equals(List.of(0, 1, 2)));
+        String many = a.runTool("search_records", "{\"artifact\":\"history\",\"limit\":3}");
+        check("다 못 보여 주면 전체 분포 요약 · 마지막 행 포함", many.contains("전체 분포: ") && many.contains("고르게 추린 3건")
+                && many.contains(a.digest.time(a.records.stream().filter(r -> r.kind == WebRecord.Kind.HISTORY)
+                        .mapToLong(r -> r.time).max().getAsLong())));
+        BrowsingAnalysis cutCase = new BrowsingAnalysis(sample(), KST);
+        cutCase.noteLoadCut("Web Cookies", 200000, 1500000);
+        check("다 못 읽은 종류를 보유 자료 · 판정 한계에 알림",
+                cutCase.inventory().contains("Web Cookies 1500000건 중 200000건")
+                && cutCase.report().contains("고르게 추려 읽었다") && cutCase.systemPrompt(null).contains("1500000건 중"));
 
         // 선조회
         check("날짜 + 시간대 → 그날 밤 기록 검색",
@@ -436,6 +452,16 @@ public final class SelfTest {
         check("같은 제목 · 도메인은 한 문서(naver 11일치 방문 → 1종)",
                 countDocs(idx, "naver.com") == 1 && idx.rows(firstDoc(idx, "naver.com")).length > 1);
 
+        // 큰 케이스: 글이 상한을 넘으면 적은 종류(검색어 등)는 다 남기고 많은 종류(방문)를 고르게 추림
+        SemanticIndex small = new SemanticIndex(a.records, new ArrayList<>(), idx.size() - 1);
+        long searches = a.records.stream().filter(r -> r.kind == WebRecord.Kind.SEARCH).map(SemanticIndex::docText)
+                .filter(java.util.Objects::nonNull).distinct().count();
+        int searchDocs = 0;
+        for (int i = 0; i < small.size(); i++) {
+            searchDocs += small.kind(i).equals("search") ? 1 : 0;
+        }
+        check("RAG 상한: 글 수를 지키고 전체 수를 기억", small.size() == idx.size() - 1 && small.totalDocs() == idx.size());
+        check("RAG 상한: 적은 종류(검색어)는 다 남기고 많은 종류(방문)에서 뺌", searchDocs == searches);
         SemanticIndex again = new SemanticIndex(a.records);
         again.build(t -> { throw new java.io.IOException("다시 계산하면 안 됨"); }, cache, "fake", m -> { });
         check("캐시가 있으면 다시 임베딩하지 않음", again.ready());
@@ -507,6 +533,9 @@ public final class SelfTest {
         check("'CCleaner 실행' → 실행 기록 + 키워드", hasCall(a.prefetch("CCleaner 실행한 적 있어?"), "search_artifacts", "ccleaner"));
         List<String[]> latest = a.prefetch("CCleaner 실행 기록 최신순으로 5개 보여줘");
         check("'최신순' → 최신부터 조회", hasCall(latest, "search_artifacts", "\"order\":\"desc\""));
+        List<String[]> named = a.prefetch("news.naver.com 에서 뭐 했어?");
+        check("도메인을 적으면 같은 사이트의 다른 호스트는 따로 조회 안 함", named.stream()
+                .filter(c -> c[0].equals("host_activity")).count() == 1 && hasCall(named, "host_activity", "news.naver.com"));
         check("'최근 문서' 의 '최근' 만으로는 최신순 아님",
                 !hasCall(a.prefetch("최근 문서랑 CCleaner 실행 기록 보여줘"), "search_artifacts", "desc"));
         check("날짜가 있으면 그 종류도 그날만", hasCall(a.prefetch("3월 11일에 실행한 프로그램"), "search_artifacts",

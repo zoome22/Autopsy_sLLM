@@ -31,10 +31,65 @@ final class ArtifactLoader {
         "TSK_DATETIME_ACCESSED", "TSK_DATETIME_START", "TSK_DATETIME", "TSK_DATETIME_SENT", "TSK_DATETIME_RCVD",
         "TSK_DATETIME_CREATED", "TSK_DATETIME_MODIFIED", "TSK_DATETIME_END"};
     private static final int MAX_VALUE = 300; // 메일 본문 같은 긴 값은 앞부분만
+    /** 속성을 한 번에 읽을 아티팩트 수. 아티팩트마다 DB 를 부르면 100만 건에 100만 번이라 묶어서 읽는다. */
+    private static final int BATCH = 2000;
+
+    /** 종류 하나를 다 읽지 못하고 추렸을 때: 읽은 행 / 케이스에 있는 행. */
+    static final class Cut {
+        final String label;
+        final int read;
+        final long total;
+
+        Cut(String label, int read, long total) {
+            this.label = label;
+            this.read = read;
+            this.total = total;
+        }
+    }
+
+    interface ArtifactFn {
+        void accept(BlackboardArtifact a) throws TskCoreException;
+    }
+
+    /**
+     * max 개를 넘으면 고르게 추린다(앞에서부터 자르면 아티팩트 ID 순, 즉 인제스트가 넣은 순서로 뒤쪽이 통째로 빠진다).
+     * 돌려준 목록은 고칠 수 있는 새 목록이라 다 쓴 칸을 비워 메모리를 돌려줄 수 있다.
+     */
+    static List<BlackboardArtifact> pick(List<BlackboardArtifact> all, int max) {
+        int n = all.size();
+        if (n <= max) {
+            return new ArrayList<>(all);
+        }
+        List<BlackboardArtifact> out = new ArrayList<>(max);
+        for (int i = 0; i < max; i++) {
+            out.add(all.get((int) ((long) i * n / max)));
+        }
+        return out;
+    }
+
+    /** BATCH 개씩 속성을 한꺼번에 읽고 fn 에 넘긴다. 넘긴 칸은 비워 속성이 메모리에 쌓이지 않게 한다. */
+    static void eachWithAttributes(SleuthkitCase skCase, List<BlackboardArtifact> arts, String label,
+            Consumer<String> progress, ArtifactFn fn) throws TskCoreException {
+        int n = arts.size();
+        for (int from = 0; from < n; from += BATCH) {
+            int to = Math.min(n, from + BATCH);
+            List<BlackboardArtifact> batch = arts.subList(from, to);
+            skCase.getBlackboard().loadBlackboardAttributes(batch);
+            for (int i = from; i < to; i++) {
+                fn.accept(arts.get(i));
+                arts.set(i, null);
+            }
+            if (n > BATCH) {
+                progress.accept(label + " 읽는 중… " + to + " / " + n + "건");
+            }
+        }
+    }
 
     private final SleuthkitCase skCase;
     private final Long dataSourceId; // null = 전체
     private final Map<Long, String> sourcePathCache = new HashMap<>();
+    /** 다 읽지 못한 종류. */
+    final List<Cut> cuts = new ArrayList<>();
 
     ArtifactLoader(Case c, Long dataSourceId) {
         this.skCase = c.getSleuthkitCase();
@@ -51,17 +106,16 @@ final class ArtifactLoader {
                 continue;
             }
             progress.accept(t.getDisplayName() + " 읽는 중…");
-            List<BlackboardArtifact> arts = dataSourceId == null
+            List<BlackboardArtifact> all = dataSourceId == null
                     ? skCase.getBlackboardArtifacts(t.getTypeID())
                     : skCase.getBlackboard().getArtifacts(t.getTypeID(), dataSourceId);
-            int n = 0;
-            for (BlackboardArtifact a : arts) {
-                if (n >= maxPerType) {
-                    break;
-                }
-                out.add(map(t, a));
-                n++;
+            long total = all.size();
+            List<BlackboardArtifact> arts = pick(all, maxPerType);
+            all = null; // 추린 목록만 남긴다
+            if (arts.size() < total) {
+                cuts.add(new Cut(t.getDisplayName(), arts.size(), total));
             }
+            eachWithAttributes(skCase, arts, t.getDisplayName(), progress, a -> out.add(map(t, a)));
         }
         return out;
     }

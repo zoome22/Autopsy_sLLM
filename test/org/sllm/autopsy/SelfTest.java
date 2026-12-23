@@ -140,7 +140,8 @@ public final class SelfTest {
         m.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "b"))));
         m.add(MiniJson.obj("role", "tool", "tool_call_id", "b", "content", "최근 결과 줄\n".repeat(300)));
         int turn = ContextFit.fit(m, 3, 4000, 0);
-        check("맞추기: 지난 턴부터 버림", turn == 1 && "지금 질문".equals(m.get(1).get("content")));
+        check("맞추기: 지난 질문은 버리지 않고 요약으로 접음", turn == 1 && "지금 질문".equals(m.get(1).get("content"))
+                && ContextFit.memo(m.get(0)).contains("질문: 옛 질문") && ContextFit.memo(m.get(0)).contains("답: 옛 답"));
         check("맞추기: 앞선 도구 결과를 줄임", ((String) m.get(3).get("content")).contains("앞선 조회 결과라 줄임"));
         check("맞추기: 최근 결과는 그대로", !((String) m.get(5).get("content")).contains("줄임"));
         check("맞추기: 예산 안", ContextFit.size(m) <= 4000);
@@ -148,6 +149,19 @@ public final class SelfTest {
         check("맞추기: 그래도 넘치면 최근 결과도 잘라 예산 안", ContextFit.size(m) <= 1200
                 && ((String) m.get(5).get("content")).contains("뒷부분을 줄임"));
         check("맞추기: 도구 결과 짝은 남김", m.size() == 6 && "b".equals(m.get(5).get("tool_call_id")));
+
+        // 지난 질문은 도구 결과부터 뺀다: 질문과 답은 그대로
+        List<Map<String, Object>> h = new java.util.ArrayList<>();
+        h.add(MiniJson.obj("role", "system", "content", "S".repeat(100)));
+        h.add(MiniJson.obj("role", "user", "content", "첫 질문"));
+        h.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "x"))));
+        h.add(MiniJson.obj("role", "tool", "tool_call_id", "x", "content", "큰 결과\n".repeat(600)));
+        h.add(MiniJson.obj("role", "assistant", "content", "첫 답: mega.nz 에서 project_backup.zip 을 받음"));
+        h.add(MiniJson.obj("role", "user", "content", "두 번째 질문"));
+        int t2 = ContextFit.fit(h, 5, 1000, 0);
+        check("맞추기: 지난 질문의 도구 결과만 빼고 질문 · 답은 남김", t2 == 3 && h.size() == 4
+                && "첫 질문".equals(h.get(1).get("content")) && String.valueOf(h.get(2).get("content")).contains("project_backup")
+                && ContextFit.memo(h.get(0)).isEmpty());
 
         int[] e = ContextFit.exceeded("HTTP 400: {\"error\":{\"code\":400,\"message\":\"the request exceeds the available "
                 + "context size, try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":16400,\"n_ctx\":16384}}");
@@ -162,12 +176,13 @@ public final class SelfTest {
         int tools = MiniJson.stringify(a.toolDefinitions()).length();
         int nCtx = sys.length() + tools + 9000;
         int[] seen = new int[3]; // 거절, 성공, 받은 프롬프트 최대
+        String[] lastBody = {""};
         com.sun.net.httpserver.HttpServer srv = com.sun.net.httpserver.HttpServer.create(
                 new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         srv.createContext("/v1/chat/completions", x -> {
+            lastBody[0] = new String(x.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
             @SuppressWarnings("unchecked")
-            Map<String, Object> body = (Map<String, Object>) MiniJson.parse(
-                    new String(x.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            Map<String, Object> body = (Map<String, Object>) MiniJson.parse(lastBody[0]);
             @SuppressWarnings("unchecked")
             long n = ContextFit.size((List<Map<String, Object>>) body.get("messages"))
                     + (body.get("tools") == null ? 0 : MiniJson.stringify(body.get("tools")).length());
@@ -214,6 +229,7 @@ public final class SelfTest {
             check("컨텍스트 초과: 서버가 거절하면 줄여서 다시 보냄 (최대 " + seen[2] + "/" + nCtx + ")", seen[0] >= 1
                     && notices.stream().anyMatch(t -> t.contains("줄여 다시")));
             check("컨텍스트 초과: 질문이 모두 답을 받음 (" + done + "/" + qs.length + ")", done == qs.length);
+            check("컨텍스트 초과: 8번째 질문에도 첫 질문이 남아 있음", lastBody[0].contains("메가에서 뭐 받고"));
             check("컨텍스트 초과: 한 번 배운 뒤로는 거절 없음 (거절 " + seen[0] + "번)", seen[0] <= 2);
         } finally {
             srv.stop(0);

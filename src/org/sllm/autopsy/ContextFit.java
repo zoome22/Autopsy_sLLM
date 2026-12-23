@@ -6,13 +6,16 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 요청이 모델 컨텍스트에 들어가게 대화 기록을 줄인다. 글자 수로 재고(토큰 환산은 호출자가), 순서대로 줄인다.
+ * 요청이 모델 컨텍스트에 들어가게 대화 기록을 줄인다. 글자 수로 재고(토큰 환산은 호출자가), 지난 대화는 버리지 않고
+ * 덜 중요한 것부터 줄인다.
  * <ol>
- * <li>지난 질문(턴)을 오래된 것부터 통째로 버린다.</li>
+ * <li>지난 질문의 도구 호출 · 결과를 뺀다(오래된 질문부터). 찾은 내용은 그 질문의 답에 이미 있다.</li>
+ * <li>지난 답이 길면 앞부분만 남긴다.</li>
+ * <li>그래도 넘치면 가장 오래된 질문과 답을 한 줄로 접어 시스템 프롬프트 끝의 '앞선 대화 요약' 에 옮긴다.</li>
  * <li>이번 질문에서 앞서 받은 도구 결과를 머리 몇 줄로 줄인다(가장 최근 조회는 그대로).</li>
  * <li>그래도 넘치면 가장 최근 도구 결과까지 잘라 맞춘다.</li>
  * </ol>
- * 도구 호출과 결과의 짝(tool_call_id)은 지킨다: 결과를 지우지 않고 내용만 줄인다.
+ * 이번 질문의 도구 호출과 결과의 짝(tool_call_id)은 지킨다: 결과를 지우지 않고 내용만 줄인다.
  */
 final class ContextFit {
 
@@ -22,6 +25,12 @@ final class ContextFit {
     static final int MIN_RESULT = 200;
     /** 메시지 하나의 틀(역할 · 템플릿 토큰) 몫. */
     private static final int PER_MESSAGE = 12;
+    /** 줄인 지난 답에 남기는 글자 수. */
+    static final int OLD_ANSWER = 500;
+    /** 앞선 대화 요약의 최대 글자 수. 넘치면 가장 오래된 줄부터 버린다. */
+    static final int MEMO_MAX = 2500;
+    static final String MEMO_HEAD = "\n\n[앞선 대화 요약 — 컨텍스트가 모자라 접어 둔 지난 질문과 답. 사용자가 앞 대화를 "
+            + "가리키면 참고하되, 시각 · 건수는 도구로 다시 확인하세요]\n";
 
     private ContextFit() {
     }
@@ -54,17 +63,52 @@ final class ContextFit {
      */
     static int fit(List<Map<String, Object>> msgs, int turnStart, long budget, long extra) {
         long total = size(msgs) + extra;
-        // 1) 지난 턴을 오래된 것부터 버린다
+        // 1) 지난 질문의 도구 호출 · 결과를 뺀다(오래된 질문부터)
+        for (int i = 1; i < turnStart && total > budget; i++) {
+            Map<String, Object> m = msgs.get(i);
+            if ("tool".equals(m.get("role")) || ("assistant".equals(m.get("role")) && m.get("tool_calls") != null)) {
+                total -= size(m);
+                msgs.remove(i);
+                turnStart--;
+                i--;
+            }
+        }
+        // 2) 지난 답이 길면 앞부분만(오래된 것부터)
+        for (int i = 1; i < turnStart && total > budget; i++) {
+            Map<String, Object> m = msgs.get(i);
+            if ("assistant".equals(m.get("role")) && m.get("content") instanceof String) {
+                String a = (String) m.get("content");
+                if (a.length() > OLD_ANSWER + 40) {
+                    String t = clipAt(a, OLD_ANSWER) + "\n…(지난 답이라 줄임)";
+                    m.put("content", t);
+                    total -= a.length() - t.length();
+                }
+            }
+        }
+        // 3) 가장 오래된 질문과 답을 '앞선 대화 요약' 으로 접는다
         while (total > budget && turnStart > 1) {
             int end = 2;
             while (end < turnStart && !"user".equals(msgs.get(end).get("role"))) {
                 end++;
+            }
+            StringBuilder line = new StringBuilder();
+            for (int i = 1; i < end; i++) {
+                Map<String, Object> m = msgs.get(i);
+                if (m.get("content") instanceof String) {
+                    String c = oneLine((String) m.get("content"));
+                    if ("user".equals(m.get("role"))) {
+                        line.append("- 질문: ").append(clipAt(c, 150));
+                    } else if ("assistant".equals(m.get("role")) && !c.isEmpty()) {
+                        line.append(" → 답: ").append(clipAt(c, 300));
+                    }
+                }
             }
             for (int i = 1; i < end; i++) {
                 total -= size(msgs.get(1));
                 msgs.remove(1);
                 turnStart--;
             }
+            total += addMemo(msgs.get(0), line.toString());
         }
         if (total <= budget) {
             return turnStart;
@@ -94,7 +138,61 @@ final class ContextFit {
                 total -= shrink(m, keep, "컨텍스트가 모자라 뒷부분을 줄임");
             }
         }
+        // 6) 마지막으로 앞선 대화 요약을 오래된 줄부터 덜어 낸다
+        while (total > budget) {
+            long cut = dropMemoLine(msgs.get(0));
+            if (cut == 0) {
+                break;
+            }
+            total -= cut;
+        }
         return turnStart;
+    }
+
+    /** 시스템 메시지 끝의 앞선 대화 요약(없으면 ""). */
+    static String memo(Map<String, Object> system) {
+        String s = String.valueOf(system.get("content"));
+        int at = s.indexOf(MEMO_HEAD);
+        return at < 0 ? "" : s.substring(at + MEMO_HEAD.length());
+    }
+
+    /** 요약에 한 줄을 더하고(넘치면 오래된 줄부터 버림) 늘어난 글자 수를 돌려준다. */
+    private static long addMemo(Map<String, Object> system, String line) {
+        if (line.isEmpty()) {
+            return 0;
+        }
+        String s = String.valueOf(system.get("content"));
+        int at = s.indexOf(MEMO_HEAD);
+        String base = at < 0 ? s : s.substring(0, at);
+        String memo = (at < 0 ? "" : s.substring(at + MEMO_HEAD.length()) + "\n") + line;
+        while (memo.length() > MEMO_MAX && memo.indexOf('\n') > 0) {
+            memo = memo.substring(memo.indexOf('\n') + 1);
+        }
+        String t = base + MEMO_HEAD + memo;
+        system.put("content", t);
+        return t.length() - s.length();
+    }
+
+    /** 요약의 가장 오래된 줄을 버리고 줄어든 글자 수를 돌려준다(요약이 없으면 0). */
+    private static long dropMemoLine(Map<String, Object> system) {
+        String s = String.valueOf(system.get("content"));
+        int at = s.indexOf(MEMO_HEAD);
+        if (at < 0) {
+            return 0;
+        }
+        String memo = s.substring(at + MEMO_HEAD.length());
+        int nl = memo.indexOf('\n');
+        String t = nl < 0 ? s.substring(0, at) : s.substring(0, at) + MEMO_HEAD + memo.substring(nl + 1);
+        system.put("content", t);
+        return s.length() - t.length();
+    }
+
+    private static String oneLine(String s) {
+        return s.replaceAll("\\s+", " ").trim();
+    }
+
+    private static String clipAt(String s, int n) {
+        return s.length() <= n ? s : s.substring(0, n) + "…";
     }
 
     /** 도구 결과를 keep 글자 안쪽 줄 경계까지 줄이고 줄인 글자 수를 돌려준다. */

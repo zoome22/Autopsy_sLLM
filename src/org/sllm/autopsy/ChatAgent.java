@@ -16,6 +16,8 @@ import java.util.Set;
  */
 final class ChatAgent {
 
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(ChatAgent.class.getName());
+
     interface Listener {
         void onReasoning(String text);
 
@@ -170,6 +172,7 @@ final class ChatAgent {
                             throw new IOException("대화가 모델 컨텍스트(" + contextTokens + " 토큰)를 넘었습니다. "
                                     + "'새 대화' 를 누르거나 '⚙ 연결 설정 › 고급 설정' 에서 컨텍스트를 늘리세요.", ex);
                         }
+                        LOG.info("sLLM: 컨텍스트 초과 — 서버 " + over[0] + " / " + over[1] + " 토큰, 줄여서 다시 보냄");
                         learnOverflow(over, sentChars);
                         l.onNotice("요청이 모델 컨텍스트보다 커서 앞선 기록을 줄여 다시 보냅니다.");
                         round--;
@@ -189,6 +192,8 @@ final class ChatAgent {
                     return Outcome.CANCELLED;
                 }
                 learnUsage(reply.promptTokens, sentChars);
+                LOG.info(String.format("sLLM: 프롬프트 %d 토큰 / 컨텍스트 %d (보낸 글자 %d, 기록 %d개, 글자당 %.2f)",
+                        reply.promptTokens, contextTokens, sentChars, messages.size(), tokensPerChar));
                 if (reply.looped) {
                     l.onToken("\n\n(같은 내용이 되풀이되어 생성을 멈췄습니다)");
                 }

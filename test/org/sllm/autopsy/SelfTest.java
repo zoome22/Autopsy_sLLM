@@ -165,7 +165,8 @@ public final class SelfTest {
             s.create(7, "image.E01", 1500); // 질문 없는 대화는 목록에 안 나옴
             s.add(id, new ConversationStore.Turn("메가에서 뭐 받았어?", "mega.nz 에서 project_backup.zip 을 받았습니다.",
                     List.<String[]>of(new String[]{"🔎 사이트 기록 모으기 · mega.nz", "다운로드 1건", "host_activity", "{\"host\":\"mega.nz\"}"}),
-                    List.of(new Evidence.Item(101, 1710161400000L, "Web Downloads", "project_backup.zip")), "qwen", 1000, 2000));
+                    List.of(new Evidence.Item(101, 1710161400000L, "Web Downloads", "project_backup.zip"),
+                            new Evidence.Item(-42, 1710161400000L, "OS Accounts", "kim")), "qwen", 1000, 2000));
             s.add(id, new ConversationStore.Turn("그 전후로 뭐 했어?", "21:50 에 \"ccleaner\" 를 검색했습니다.\n줄바꿈",
                     List.of(), List.of(), "qwen", 3000, 4000));
             long other = s.create(-1, "전체", 5000);
@@ -183,6 +184,8 @@ public final class SelfTest {
                     && t.get(0).tools.get(0)[3].contains("mega.nz"));
             check("대화 DB: 도구 줄 · 근거 아티팩트 ID 도 저장", t.get(0).tools.get(0)[1].equals("다운로드 1건")
                     && t.get(0).evidence.get(0).artifactId == 101 && t.get(0).evidence.get(0).label.equals("Web Downloads"));
+            check("대화 DB: OS 계정 근거(음수 ID)도 그대로", t.get(0).evidence.size() == 2
+                    && t.get(0).evidence.get(1).artifactId == -42);
             s.delete(id);
             check("대화 DB: 삭제", s.list(7L).isEmpty() && s.turns(id).isEmpty());
         }
@@ -811,10 +814,10 @@ public final class SelfTest {
         check("PC 주인 질문 → OS 계정 선조회", hasCall(a.prefetch("이 pc 누구 거야?"), "search_artifacts", "os_account"));
         check("윈도우 설치일 질문 → OS 정보 선조회", hasCall(a.prefetch("윈도우 설치 날짜가 언제야?"), "search_artifacts",
                 "os_info"));
-        check("아티팩트가 아닌 OS 계정은 근거 링크에서 빠짐",
+        check("OS 계정도 근거로 잡힘(-객체 ID)",
                 Evidence.match("kim 계정 마지막 로그인은 2024-03-15 09:00", new ArrayList<>(o),
                         t -> java.time.Instant.ofEpochSecond(t).atZone(KST).toLocalDateTime().toString().replace('T', ' '))
-                        .stream().noneMatch(i -> i.artifactId <= 0));
+                        .stream().anyMatch(i -> i.artifactId == -1001));
         check("관련 종류가 없으면 블록 없음", !new BrowsingAnalysis(sample(), otherSample(), KST).systemPrompt(null)
                 .contains("[시스템 · 계정]"));
     }
@@ -831,7 +834,8 @@ public final class SelfTest {
         if (lastLogin > 0 && created > 0) {
             t.put("Date Created", created);
         }
-        return new CaseRecord("TSK_OS_ACCOUNT", "OS Accounts", time, name, f, t, "", 0);
+        return new CaseRecord("TSK_OS_ACCOUNT", "OS Accounts", time, name, f, t, "",
+                login.equals("kim") ? -1001 : -1000 - login.length());
     }
 
     private static CaseRecord other(String type, String label, long time, String field, String value, String source,

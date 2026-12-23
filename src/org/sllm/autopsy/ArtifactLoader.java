@@ -126,7 +126,8 @@ final class ArtifactLoader {
     static final String OS_ACCOUNT_LABEL = "OS Accounts";
 
     /**
-     * OS 계정(사용자 · 서비스 계정)을 CaseRecord 로. 아티팩트가 아니라 artifactId 는 0 이다(근거 클릭 대상에서 빠짐).
+     * OS 계정(사용자 · 서비스 계정)을 CaseRecord 로. 아티팩트가 아니라 artifactId 에 -객체 ID 를 넣는다
+     * (근거를 누르면 OS 계정으로 연다).
      * 대표 시각은 마지막 로그인, 없으면 생성 시각.
      */
     List<CaseRecord> loadOsAccounts() throws TskCoreException {
@@ -187,7 +188,7 @@ final class ArtifactLoader {
                 time = created;
                 timeName = "Date Created";
             }
-            out.add(new CaseRecord(OS_ACCOUNT_TYPE, OS_ACCOUNT_LABEL, time, timeName, fields, times, "", 0));
+            out.add(new CaseRecord(OS_ACCOUNT_TYPE, OS_ACCOUNT_LABEL, time, timeName, fields, times, "", -acc.getId()));
         }
         return out;
     }

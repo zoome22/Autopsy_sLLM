@@ -84,7 +84,7 @@ final class Evidence {
         for (Object o : shown) {
             long time = o instanceof WebRecord ? ((WebRecord) o).time : ((CaseRecord) o).time;
             long id = o instanceof WebRecord ? ((WebRecord) o).artifactId : ((CaseRecord) o).artifactId;
-            if (time <= 0 || id <= 0 || seen.contains(id)) {
+            if (time <= 0 || id == 0 || seen.contains(id)) {
                 continue;
             }
             String stamp = fmt.apply(time); // yyyy-MM-dd HH:mm
@@ -117,7 +117,7 @@ final class Evidence {
         for (Object o : shown) {
             long time = o instanceof WebRecord ? ((WebRecord) o).time : ((CaseRecord) o).time;
             long id = o instanceof WebRecord ? ((WebRecord) o).artifactId : ((CaseRecord) o).artifactId;
-            if (id <= 0 || seen.contains(id)) {
+            if (id == 0 || seen.contains(id)) {
                 continue;
             }
             for (String t : strongTokens(o)) {

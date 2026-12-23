@@ -54,6 +54,7 @@ import org.sleuthkit.autopsy.ingest.IngestManager;
 import org.sleuthkit.autopsy.ingest.events.DataSourceAnalysisEvent;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.Content;
+import org.sleuthkit.datamodel.OsAccount;
 import org.sleuthkit.datamodel.SleuthkitCase;
 import org.sleuthkit.datamodel.TskCoreException;
 
@@ -1145,8 +1146,12 @@ public final class AgentTopComponent extends TopComponent {
         return s == null ? "" : s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
-    /** 근거 아티팩트를 Autopsy 트리에서 연다(결과 목록에서 그 행이 선택된다). */
+    /** 근거 아티팩트를 Autopsy 트리에서 연다(결과 목록에서 그 행이 선택된다). 음수 ID 는 OS 계정. */
     private void openArtifact(long artifactId) {
+        if (artifactId < 0) {
+            openOsAccount(-artifactId);
+            return;
+        }
         new SwingWorker<BlackboardArtifact, Void>() {
             @Override
             protected BlackboardArtifact doInBackground() throws Exception {
@@ -1167,6 +1172,35 @@ public final class AgentTopComponent extends TopComponent {
                 } catch (Exception ex) {
                     Throwable t = ex.getCause() == null ? ex : ex.getCause();
                     LOG.log(Level.WARNING, "sLLM: open artifact failed", t);
+                    transcript.block(Transcript.Kind.ERROR, "Autopsy 에서 열지 못했습니다: " + t.getMessage());
+                }
+            }
+        }.execute();
+    }
+
+    /** 근거의 OS 계정을 Autopsy 트리의 OS Accounts 에서 연다. */
+    private void openOsAccount(long objectId) {
+        new SwingWorker<OsAccount, Void>() {
+            @Override
+            protected OsAccount doInBackground() throws Exception {
+                return Case.getCurrentCaseThrows().getSleuthkitCase().getOsAccountManager()
+                        .getOsAccountByObjectId(objectId);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    OsAccount acc = get();
+                    if (acc == null) {
+                        transcript.block(Transcript.Kind.ERROR, "그 OS 계정을 케이스에서 찾지 못했습니다(ID " + objectId + ").");
+                        return;
+                    }
+                    DirectoryTreeTopComponent tree = DirectoryTreeTopComponent.findInstance();
+                    tree.viewOsAccount(acc);
+                    tree.requestActive();
+                } catch (Exception ex) {
+                    Throwable t = ex.getCause() == null ? ex : ex.getCause();
+                    LOG.log(Level.WARNING, "sLLM: open OS account failed", t);
                     transcript.block(Transcript.Kind.ERROR, "Autopsy 에서 열지 못했습니다: " + t.getMessage());
                 }
             }

@@ -25,6 +25,7 @@ final class CaseRecord {
     final Map<String, Long> times;
     final String source;  // 아티팩트가 달린 파일의 경로
     final String user;
+    /** 블랙보드 아티팩트 ID. 음수면 OS 계정(-객체 ID, 아티팩트가 아님), 0 이면 열 대상 없음. */
     final long artifactId;
     private final String hay;
 

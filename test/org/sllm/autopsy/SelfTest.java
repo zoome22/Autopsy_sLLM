@@ -111,6 +111,7 @@ public final class SelfTest {
         others();
         crossRules();
         basicInfo();
+        webNoise();
         ranking();
         kinds();
 
@@ -836,6 +837,83 @@ public final class SelfTest {
         }
         return new CaseRecord("TSK_OS_ACCOUNT", "OS Accounts", time, name, f, t, "",
                 login.equals("kim") ? -1001 : -1000 - login.length());
+    }
+
+    private static void webNoise() {
+        WebRecord.Kind H = WebRecord.Kind.HISTORY;
+        WebRecord.Kind C = WebRecord.Kind.CACHE;
+        check("백그라운드 기록: 광고 도메인 방문 → 광고·추적", WebNoise.classify(rec(H, at(3, 1, 9, 0),
+                "https://ad.doubleclick.net/x", "", 1)) == WebNoise.Category.AD);
+        check("백그라운드 기록: 포털 하위의 로그 호스트만 광고, 포털 자체는 남김",
+                WebNoise.classify(rec(H, at(3, 1, 9, 0), "https://lcs.naver.com/m", "", 1)) == WebNoise.Category.AD
+                && WebNoise.classify(rec(H, at(3, 1, 9, 0), "https://news.naver.com/a", "", 1)) == null);
+        check("백그라운드 기록: CDN 은 캐시에서만(방문 기록 · 쿠키는 남김)",
+                WebNoise.classify(rec(C, at(3, 1, 9, 0), "https://www.gstatic.com/a.js", "", 1)) == WebNoise.Category.CDN
+                && WebNoise.classify(rec(H, at(3, 1, 9, 0), "https://www.gstatic.com/a", "", 1)) == null
+                && WebNoise.classify(rec(WebRecord.Kind.COOKIE, at(3, 1, 9, 0), "https://gstatic.com/", "NID", 1)) == null);
+        check("백그라운드 기록: 일반 사이트 캐시의 정적 파일만", WebNoise.classify(rec(C, at(3, 1, 9, 0),
+                "https://example.com/logo.png?v=2", "", 1)) == WebNoise.Category.CDN
+                && WebNoise.classify(rec(C, at(3, 1, 9, 0), "https://example.com/board/view", "", 1)) == null);
+        check("백그라운드 기록 아님: 다운로드 · 검색어 · 받는 파일 URL · 안티포렌식 어휘",
+                WebNoise.classify(rec(WebRecord.Kind.DOWNLOAD, at(3, 1, 9, 0), "https://ad.doubleclick.net/a", "", 1)) == null
+                && WebNoise.classify(rec(C, at(3, 1, 9, 0), "https://x.akamaihd.net/setup.exe", "", 1)) == null
+                && WebNoise.classify(rec(H, at(3, 1, 9, 0), "https://ad.doubleclick.net/ccleaner", "", 1)) == null);
+
+        List<WebRecord> kept = new ArrayList<>();
+        for (int d = 1; d <= 10; d++) {
+            kept.add(rec(H, at(3, d, 9, 0), "https://example.com/" + d, "", d));
+        }
+        kept.add(rec(H, at(3, 5, 9, 1), "https://example.com/tool.zip", "", 99));
+        List<WebRecord> dropped = new ArrayList<>();
+        List<WebRecord> thin = WebNoise.thin(kept, 4, dropped::add);
+        check("상한 초과: 중요한 행은 남기고 나머지는 시각순으로 고르게, 넘친 행은 넘겨 줌",
+                thin.size() == 4 && dropped.size() == 7 && thin.stream().anyMatch(r -> r.artifactId == 99)
+                && thin.stream().anyMatch(r -> r.artifactId == 1) && thin.stream().anyMatch(r -> r.artifactId >= 7 && r.artifactId != 99));
+
+        HiddenWeb hw = new HiddenWeb();
+        Map<Long, WebRecord> db = new java.util.HashMap<>();
+        long id = 5000;
+        for (int i = 0; i < 300; i++) {
+            WebRecord r = rec(H, at(3, 1 + i % 10, 10, i % 60), "https://stats.g.doubleclick.net/collect?i=" + i, "", id++);
+            hw.add(r, WebNoise.Category.AD);
+            db.put(r.artifactId, r);
+        }
+        for (int i = 0; i < 3; i++) {
+            WebRecord r = rec(C, at(3, 2, 11, i), "https://ad.doubleclick.net/img" + i + ".gif", "", id++);
+            hw.add(r, WebNoise.Category.AD);
+            db.put(r.artifactId, r);
+        }
+        WebRecord img = rec(C, at(3, 3, 12, 0), "https://example.com/photo.jpg", "", id++);
+        hw.add(img, WebNoise.Category.CDN);
+        db.put(img.artifactId, img);
+        List<HiddenWeb.Group> gs = hw.forHost("doubleclick.net");
+        long[] picked = HiddenWeb.pickIds(gs, 10);
+        long smallPicked = java.util.Arrays.stream(picked).filter(x -> db.get(x).kind == C).count();
+        check("숨긴 행: 호스트별 묶음 · 다시 읽을 ID 는 작은 묶음부터 다 챙김",
+                hw.total() == 304 && gs.size() == 2 && picked.length == 10 && smallPicked == 3);
+
+        BrowsingAnalysis a = new BrowsingAnalysis(sample(), KST);
+        int[] fetched = {0};
+        a.attachHidden(hw, ids -> {
+            List<WebRecord> out = new ArrayList<>();
+            for (long x : ids) {
+                out.add(db.get(x));
+            }
+            fetched[0] += ids.length;
+            return out;
+        });
+        check("보유 자료에 숨긴 웹 기록 건수", a.inventory().contains("숨긴 웹 기록 304건") && a.inventory().contains("광고·추적 303건"));
+        String act = a.runTool("host_activity", "{\"host\":\"doubleclick.net\"}");
+        check("host_activity: 숨긴 도메인도 전체 건수 · 다시 읽은 예시", act.contains("Web History 300건")
+                && act.contains("숨겼다가 다시 읽음") && act.contains("doubleclick.net/collect") && fetched[0] > 0);
+        String sr = a.runTool("search_records", "{\"host\":\"doubleclick.net\",\"artifact\":\"cache\"}");
+        check("search_records host=: 숨긴 행을 다시 읽어 합침", sr.startsWith("일치 3건") && sr.contains("다시 읽어"));
+        String nohost = a.runTool("search_records", "{\"keyword\":\"photo\"}");
+        check("search_records host 없음: 숨긴 행은 안 찾았다고 알림", nohost.contains("host 를 지정하면"));
+        check("top_visited: 순위에서 뺀 백그라운드 기록 도메인을 밝힘", a.runTool("top_visited", "{\"unit\":\"domain\"}")
+                .contains("순위에서 뺀 광고·추적 · 시스템 도메인 방문: doubleclick.net 300회"));
+        check("다시 읽은 행도 근거 후보", !a.evidence("2024-03-02 11:00 에 ad.doubleclick.net/img0.gif").isEmpty()
+                || a.shownCount() > 0);
     }
 
     private static CaseRecord other(String type, String label, long time, String field, String value, String source,

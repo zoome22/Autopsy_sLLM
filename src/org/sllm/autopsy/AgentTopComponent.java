@@ -577,7 +577,7 @@ public final class AgentTopComponent extends TopComponent {
         } catch (TskCoreException | RuntimeException ex) {
             LOG.log(Level.INFO, "OS 계정을 읽지 못함", ex);
         }
-        if (records.isEmpty() && others.isEmpty()) {
+        if (records.isEmpty() && others.isEmpty() && web.hidden.isEmpty()) {
             return null;
         }
         progress.accept("집계 · 룰 탐지 중…");
@@ -585,6 +585,7 @@ public final class AgentTopComponent extends TopComponent {
         List<ArtifactLoader.Cut> cuts = new ArrayList<>(web.cuts);
         cuts.addAll(other.cuts);
         cuts.forEach(x -> a.noteLoadCut(x.label, x.read, x.total));
+        a.attachHidden(web.hidden, web::fetch);
         return a;
     }
 

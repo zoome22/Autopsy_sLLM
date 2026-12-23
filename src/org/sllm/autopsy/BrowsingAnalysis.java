@@ -163,6 +163,58 @@ final class BrowsingAnalysis {
         return o.toString();
     }
 
+    /** 메모리에 올리지 않은 웹 행(백그라운드 기록 · 상한 초과). 없으면 null. */
+    private volatile HiddenWeb hidden;
+    private volatile HiddenWeb.Fetcher fetcher;
+    /** 도메인을 지정한 조회에서 숨긴 행을 다시 읽는 최대 수. */
+    static final int HIDDEN_FETCH_MAX = 2000;
+
+    /**
+     * 불러올 때 메모리에 올리지 않은 웹 행을 붙인다. 순위 · 집계 · 검색은 남긴 행으로 하고, 도메인을 지정한
+     * 조회(host_activity · search_records host=)에서만 fetcher 로 다시 읽어 합친다.
+     */
+    void attachHidden(HiddenWeb h, HiddenWeb.Fetcher f) {
+        if (h == null || h.isEmpty()) {
+            return;
+        }
+        hidden = h;
+        fetcher = f;
+        limits.add("웹 기록 " + h.total() + "건(" + h.summary() + ")은 백그라운드 기록(사용자가 직접 연 게 아니라 페이지 · 브라우저 · OS 가 저절로 남긴 광고·추적 · CDN · "
+                + "시스템 요청)이거나 상한 초과라 순위 · 집계 · 검색에서 뺐다. "
+                + "버린 것은 아니고, 도메인을 지정해 조회하면 다시 읽는다. 백그라운드 기록 분류는 코드의 도메인 목록 기준.");
+    }
+
+    /** host 의 숨긴 묶음(kind 가 null 이면 모든 종류). 숨긴 행이 없으면 빈 목록. */
+    private List<HiddenWeb.Group> hiddenFor(String host, WebRecord.Kind kind) {
+        HiddenWeb h = hidden;
+        List<HiddenWeb.Group> out = new ArrayList<>();
+        if (h == null) {
+            return out;
+        }
+        for (HiddenWeb.Group g : h.forHost(host)) {
+            if (kind == null || g.kind == kind) {
+                out.add(g);
+            }
+        }
+        return out;
+    }
+
+    /** 숨긴 행을 최대 max 개 다시 읽는다. 못 읽으면 error[0] 에 까닭을 넣고 빈 목록. */
+    private List<WebRecord> refetch(List<HiddenWeb.Group> gs, int max, String[] error) {
+        HiddenWeb.Fetcher f = fetcher;
+        if (gs.isEmpty() || f == null) {
+            return new ArrayList<>();
+        }
+        try {
+            List<WebRecord> rows = new ArrayList<>(f.fetch(HiddenWeb.pickIds(gs, max)));
+            rows.sort(Comparator.comparingLong((WebRecord r) -> r.time <= 0 ? Long.MAX_VALUE : r.time));
+            return rows;
+        } catch (Exception ex) {
+            error[0] = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+            return new ArrayList<>();
+        }
+    }
+
     /** 불러올 때 다 읽지 못한 종류(표시 이름 → {읽은 행, 케이스의 행}). */
     private final Map<String, long[]> loadCuts = new LinkedHashMap<>();
 
@@ -183,6 +235,11 @@ final class BrowsingAnalysis {
         n.forEach((k, v) -> b.append(b.length() == 0 ? "" : " · ").append(k.label).append(' ').append(v).append("건"));
         if (!others.isEmpty()) {
             b.append(b.length() == 0 ? "" : " · ").append(others.inventory());
+        }
+        HiddenWeb h = hidden;
+        if (h != null) {
+            b.append(" (백그라운드 기록 · 상한 초과로 숨긴 웹 기록 ").append(h.total()).append("건: ").append(h.summary())
+                    .append(" — 도메인을 지정해 조회하면 다시 읽음)");
         }
         if (!loadCuts.isEmpty()) {
             b.append(" (다 읽지 못하고 추린 종류: ");
@@ -717,7 +774,7 @@ final class BrowsingAnalysis {
                 tool("host_activity",
                         "Summarize everything recorded for one domain across all artifact types: counts, first and last "
                         + "time, sample titles, search terms and downloaded files. Also tells whether the domain is missing "
-                        + "from the visit history while present elsewhere.",
+                        + "from the visit history while present elsewhere. Includes rows hidden as background traffic (ads/trackers, CDN, system updates).",
                         MiniJson.obj("host", MiniJson.obj("type", "string", "description", "Domain such as example.com.")),
                         MiniJson.arr("host")),
                 tool("top_visited",
@@ -910,32 +967,45 @@ final class BrowsingAnalysis {
         }
         limit = Math.max(1, Math.min(MAX_LIMIT, limit));
 
+        java.util.function.Predicate<WebRecord> match = r -> (kind == null || r.kind == kind)
+                && WebRecord.hostMatches(r.host, host)
+                && (keyword.isEmpty() || (r.url + "\n" + WebRecord.readable(r.url) + "\n" + r.text + "\n" + r.host)
+                        .toLowerCase(Locale.ROOT).contains(keyword))
+                && (from == null && to == null
+                        || r.time > 0 && (from == null || r.time >= from) && (to == null || r.time <= to));
         List<WebRecord> hits = new ArrayList<>();
         for (WebRecord r : records) {
-            if (kind != null && r.kind != kind) {
-                continue;
+            if (match.test(r)) {
+                hits.add(r);
             }
-            if (!WebRecord.hostMatches(r.host, host)) {
-                continue;
+        }
+        // 도메인을 지정했으면 백그라운드 기록으로 숨긴 그 도메인의 행도 다시 읽어 합친다
+        String hiddenNote = "";
+        if (!host.isEmpty()) {
+            List<HiddenWeb.Group> gs = hiddenFor(host, kind);
+            int hiddenTotal = gs.stream().mapToInt(g -> g.count).sum();
+            if (hiddenTotal > 0) {
+                String[] err = new String[1];
+                List<WebRecord> back = refetch(gs, HIDDEN_FETCH_MAX, err);
+                int before = hits.size();
+                back.stream().filter(match).forEach(hits::add);
+                hits.sort(Comparator.comparingLong((WebRecord r) -> r.time <= 0 ? Long.MAX_VALUE : r.time));
+                hiddenNote = err[0] != null
+                        ? "참고: 백그라운드 기록으로 숨긴 " + hiddenTotal + "건을 다시 읽지 못했습니다(" + err[0] + ").\n"
+                        : "참고: 백그라운드 기록 · 상한 초과로 숨겼던 " + hiddenTotal + "건 중 " + back.size() + "건을 다시 읽어 "
+                                + (hits.size() - before) + "건을 합쳤습니다.\n";
             }
-            if (!keyword.isEmpty()
-                    && !(r.url + "\n" + WebRecord.readable(r.url) + "\n" + r.text + "\n" + r.host)
-                            .toLowerCase(Locale.ROOT).contains(keyword)) {
-                continue;
-            }
-            if (from != null || to != null) {
-                if (r.time <= 0 || (from != null && r.time < from) || (to != null && r.time > to)) {
-                    continue;
-                }
-            }
-            hits.add(r);
+        } else if (hidden != null && (kind == null ? hidden.total() : hidden.count(kind)) > 0) {
+            hiddenNote = "참고: 백그라운드 기록 · 상한 초과로 숨긴 웹 기록 " + (kind == null ? hidden.total() : hidden.count(kind))
+                    + "건은 이 검색에 들어가지 않았습니다. host 를 지정하면 다시 읽어 찾습니다.\n";
         }
         StringBuilder o = new StringBuilder("일치 ").append(hits.size()).append("건");
         if (hits.isEmpty()) {
             return o.append(". 조건: ").append(conditions(artifactLabel(artifact), keyword, host, fromArg, toArg))
-                    .append('\n').toString();
+                    .append('\n').append(hiddenNote).toString();
         }
-        return listRows(o, hits, order, limit, r -> r.time, this::formatRecord);
+        return clip(listRows(o, hits, order, limit, r -> r.time, this::formatRecord) + hiddenNote,
+                TOOL_RESULT_LIMIT + 300);
     }
 
     private String formatRecord(int n, WebRecord r) {
@@ -1376,6 +1446,32 @@ final class BrowsingAnalysis {
                 show(r);
             }
         }
+        // 백그라운드 기록 · 상한 초과로 숨긴 행: 건수 · 기간은 전체를 더하고, 예시는 일부를 다시 읽어 채운다
+        Map<WebRecord.Kind, Map<String, Integer>> hiddenBy = new EnumMap<>(WebRecord.Kind.class);
+        List<HiddenWeb.Group> gs = hiddenFor(host, null);
+        String[] err = new String[1];
+        for (HiddenWeb.Group g : gs) {
+            long[] s = stat.computeIfAbsent(g.kind, k -> new long[3]);
+            s[0] += g.count;
+            if (g.first > 0) {
+                s[1] = s[1] == 0 ? g.first : Math.min(s[1], g.first);
+                s[2] = Math.max(s[2], g.last);
+            }
+            hiddenBy.computeIfAbsent(g.kind, k -> new LinkedHashMap<>()).merge(g.category.label, g.count, Integer::sum);
+        }
+        int shownBack = 0;
+        for (WebRecord r : refetch(gs, 200, err)) {
+            Set<String> sm = samples.computeIfAbsent(r.kind, k -> new LinkedHashSet<>());
+            String url = WebRecord.readable(r.url);
+            String sample = r.text.isEmpty() ? url
+                    : url.isEmpty() || r.kind == WebRecord.Kind.COOKIE ? r.text : r.text + " | " + url;
+            if (!sample.isEmpty() && sm.size() < 8) {
+                sm.add(clip(sample, 200));
+            }
+            if (shownBack++ < 50) {
+                show(r);
+            }
+        }
         if (stat.isEmpty()) {
             return host + ": 어떤 아티팩트에도 기록이 없습니다.\n";
         }
@@ -1385,9 +1481,19 @@ final class BrowsingAnalysis {
             if (s[1] > 0) {
                 o.append(" (").append(digest.time(s[1])).append(" ~ ").append(digest.time(s[2])).append(')');
             }
+            Map<String, Integer> hb = hiddenBy.get(k);
+            if (hb != null) {
+                o.append(" — 그중 ");
+                int[] i = {0};
+                hb.forEach((c, n) -> o.append(i[0]++ == 0 ? "" : " · ").append(c).append(' ').append(n).append("건"));
+                o.append("은 숨겼다가 다시 읽음");
+            }
             o.append('\n');
             samples.getOrDefault(k, Collections.emptySet()).forEach(x -> o.append("    · ").append(x).append('\n'));
         });
+        if (err[0] != null) {
+            o.append("참고: 숨긴 기록의 예시를 다시 읽지 못했습니다(").append(err[0]).append(").\n");
+        }
         if (anyHistory && !stat.containsKey(WebRecord.Kind.HISTORY)) {
             o.append("참고: 방문 기록(history)에는 이 도메인이 없고 다른 아티팩트에만 남아 있습니다. "
                     + "선택 삭제·시크릿 모드·서드파티 요청(광고·임베드) 등 여러 원인이 가능합니다.\n");
@@ -1446,6 +1552,17 @@ final class BrowsingAnalysis {
             o.append(sec);
             if (!keys.isEmpty()) {
                 rankSections.add(new Object[]{sec.toString(), keys});
+            }
+        }
+        HiddenWeb h = hidden;
+        if (h != null && host.isEmpty()) {
+            List<Map.Entry<String, Integer>> noise = h.hiddenHistoryDomains(5);
+            if (!noise.isEmpty()) {
+                o.append("\n순위에서 뺀 광고·추적 · 시스템 도메인 방문: ");
+                for (int i = 0; i < noise.size(); i++) {
+                    o.append(i == 0 ? "" : ", ").append(noise.get(i).getKey()).append(' ').append(noise.get(i).getValue()).append("회");
+                }
+                o.append('\n');
             }
         }
         rankHeader = header;

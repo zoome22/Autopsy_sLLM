@@ -570,6 +570,12 @@ public final class AgentTopComponent extends TopComponent {
         ArtifactLoader other = new ArtifactLoader(c, ds);
         List<WebRecord> records = web.load(progress, SllmSettings.maxRowsPerType());
         List<CaseRecord> others = other.load(progress, SllmSettings.maxRowsPerType());
+        try {
+            progress.accept("OS 계정 읽는 중…");
+            others.addAll(other.loadOsAccounts());
+        } catch (TskCoreException | RuntimeException ex) {
+            LOG.log(Level.INFO, "OS 계정을 읽지 못함", ex);
+        }
         if (records.isEmpty() && others.isEmpty()) {
             return null;
         }

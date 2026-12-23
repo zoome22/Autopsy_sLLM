@@ -315,7 +315,8 @@ final class BrowsingAnalysis {
 
     private String systemPrompt(String template, int level) {
         String t = template == null || template.trim().isEmpty() ? DEFAULT_PROMPT : template;
-        String other = others.isEmpty() ? "" : "\n" + others.overview();
+        String basic = others.basicInfo();
+        String other = others.isEmpty() ? "" : "\n" + (basic.isEmpty() ? "" : basic + "\n") + others.overview();
         if (!t.contains("{others}")) {
             t = t + "{others}"; // 직접 만든 지시문에도 기타 아티팩트 개요는 붙인다
         }

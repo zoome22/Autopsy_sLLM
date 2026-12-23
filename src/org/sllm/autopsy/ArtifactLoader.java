@@ -12,6 +12,7 @@ import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.BlackboardAttribute;
 import org.sleuthkit.datamodel.BlackboardAttribute.TSK_BLACKBOARD_ATTRIBUTE_VALUE_TYPE;
 import org.sleuthkit.datamodel.Content;
+import org.sleuthkit.datamodel.OsAccount;
 import org.sleuthkit.datamodel.SleuthkitCase;
 import org.sleuthkit.datamodel.TskCoreException;
 
@@ -116,6 +117,77 @@ final class ArtifactLoader {
                 cuts.add(new Cut(t.getDisplayName(), arts.size(), total));
             }
             eachWithAttributes(skCase, arts, t.getDisplayName(), progress, a -> out.add(map(t, a)));
+        }
+        return out;
+    }
+
+    /** OS 계정 종류 이름. 4.23 에서 OS 계정은 블랙보드 아티팩트가 아니라 따로 읽는다. */
+    static final String OS_ACCOUNT_TYPE = "TSK_OS_ACCOUNT";
+    static final String OS_ACCOUNT_LABEL = "OS Accounts";
+
+    /**
+     * OS 계정(사용자 · 서비스 계정)을 CaseRecord 로. 아티팩트가 아니라 artifactId 는 0 이다(근거 클릭 대상에서 빠짐).
+     * 대표 시각은 마지막 로그인, 없으면 생성 시각.
+     */
+    List<CaseRecord> loadOsAccounts() throws TskCoreException {
+        List<CaseRecord> out = new ArrayList<>();
+        List<OsAccount> accounts = dataSourceId == null
+                ? skCase.getOsAccountManager().getOsAccounts()
+                : skCase.getOsAccountManager().getOsAccountsByDataSourceObjId(dataSourceId);
+        for (OsAccount acc : accounts) {
+            Map<String, String> fields = new LinkedHashMap<>();
+            Map<String, Long> times = new LinkedHashMap<>();
+            acc.getLoginName().ifPresent(v -> fields.put("Login Name", v));
+            acc.getFullName().filter(v -> !v.trim().isEmpty()).ifPresent(v -> fields.put("Full Name", v));
+            acc.getAddr().ifPresent(v -> fields.put("Address", v));
+            acc.getOsAccountType().ifPresent(v -> fields.put("Type", v.getName()));
+            acc.getOsAccountStatus().ifPresent(v -> fields.put("Status", v.getName()));
+            long lastLogin = 0;
+            try {
+                for (OsAccount.OsAccountAttribute x : acc.getExtendedOsAccountAttributes()) {
+                    BlackboardAttribute.Type at = x.getAttributeType();
+                    String name = at.getDisplayName();
+                    if (at.getValueType() == TSK_BLACKBOARD_ATTRIBUTE_VALUE_TYPE.DATETIME) {
+                        long v = x.getValueLong();
+                        if (v > 0) {
+                            if ("TSK_DATETIME_ACCESSED".equals(at.getTypeName()) && lastLogin == 0) {
+                                lastLogin = v;
+                            }
+                            put(times, name, v);
+                        }
+                        continue;
+                    }
+                    if (at.getValueType() == TSK_BLACKBOARD_ATTRIBUTE_VALUE_TYPE.BYTE) {
+                        continue;
+                    }
+                    String v = x.getDisplayString();
+                    if (v != null && !v.trim().isEmpty()) {
+                        put(fields, name, CaseRecord.repairAnsi(v).replaceAll("\\s+", " ").trim());
+                    }
+                }
+            } catch (TskCoreException ex) {
+                // 확장 속성을 못 읽어도 기본 값은 남긴다
+            }
+            long created = acc.getCreationTime().orElse(0L);
+            long time = 0;
+            String timeName = "";
+            if (lastLogin > 0) {
+                time = lastLogin;
+                for (Map.Entry<String, Long> e : times.entrySet()) {
+                    if (e.getValue() == lastLogin) {
+                        timeName = e.getKey();
+                        break;
+                    }
+                }
+                times.remove(timeName);
+                if (created > 0) {
+                    put(times, "Date Created", created);
+                }
+            } else if (created > 0) {
+                time = created;
+                timeName = "Date Created";
+            }
+            out.add(new CaseRecord(OS_ACCOUNT_TYPE, OS_ACCOUNT_LABEL, time, timeName, fields, times, "", 0));
         }
         return out;
     }

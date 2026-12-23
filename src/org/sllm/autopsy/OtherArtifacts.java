@@ -84,6 +84,129 @@ final class OtherArtifacts {
         return o.toString();
     }
 
+    private static final int BASIC_MAX = 1800;
+    private static final int BASIC_ACCOUNTS = 12;
+    private static final int BASIC_SERVICES = 12;
+    /** OS 정보에서 지시문에 넣지 않을 값(길고 뜻이 적다). */
+    private static final Set<String> OS_INFO_SKIP = Set.of("Temporary Files Directory", "Path");
+
+    /**
+     * 지시문 맨 앞에 붙일 시스템 · 계정 요약: OS 정보(제품 · 컴퓨터 이름 · 소유자 · 설치 시각), OS 계정(사용자 계정 먼저,
+     * 최근 로그인 순), 웹 · 서비스 계정. "이 PC 누구 거야", "윈도우 언제 설치했어" 같은 질문은 도구 없이 답할 수 있다.
+     * 해당 종류가 하나도 없으면 빈 문자열.
+     */
+    String basicInfo() {
+        List<CaseRecord> os = new ArrayList<>();
+        List<CaseRecord> users = new ArrayList<>();
+        List<CaseRecord> services = new ArrayList<>();
+        for (CaseRecord r : records) {
+            String t = r.type.toLowerCase(Locale.ROOT);
+            if (t.contains("os_info")) {
+                os.add(r);
+            } else if (t.contains("os_account")) {
+                users.add(r);
+            } else if (t.contains("service_account")) {
+                services.add(r);
+            }
+        }
+        if (os.isEmpty() && users.isEmpty() && services.isEmpty()) {
+            return "";
+        }
+        StringBuilder o = new StringBuilder("[시스템 · 계정] 이 PC 의 기본 정보(코드가 모은 값)\n");
+        Set<String> seen = new LinkedHashSet<>();
+        for (CaseRecord r : os) {
+            StringBuilder line = new StringBuilder();
+            r.fields.forEach((k, v) -> {
+                if (!OS_INFO_SKIP.contains(k)) {
+                    line.append(line.length() == 0 ? "" : " · ").append(k).append(": ").append(BrowsingAnalysis.clip(v, 60));
+                }
+            });
+            if (r.time > 0) {
+                line.append(line.length() == 0 ? "" : " · ").append(r.timeName.isEmpty() ? "시각" : r.timeName)
+                        .append(": ").append(fmt.apply(r.time));
+            }
+            if (line.length() > 0 && seen.add(line.toString())) {
+                o.append("- OS 정보: ").append(line).append('\n');
+            }
+        }
+        if (!users.isEmpty()) {
+            List<CaseRecord> u = new ArrayList<>(users);
+            // 사용자(대화형) 계정 먼저, 그다음 최근 로그인 순
+            u.sort(Comparator.comparing((CaseRecord r) -> !"interactive".equalsIgnoreCase(r.fields.getOrDefault("Type", "")))
+                    .thenComparing(r -> -lastLogin(r)));
+            long interactive = users.stream()
+                    .filter(r -> "interactive".equalsIgnoreCase(r.fields.getOrDefault("Type", ""))).count();
+            o.append("- OS 계정 ").append(users.size()).append("개");
+            if (interactive > 0) {
+                o.append("(사용자 계정 ").append(interactive).append("개)");
+            }
+            o.append(":\n");
+            for (int i = 0; i < u.size() && i < BASIC_ACCOUNTS; i++) {
+                o.append("  · ").append(accountLine(u.get(i))).append('\n');
+            }
+            if (u.size() > BASIC_ACCOUNTS) {
+                o.append("  · … 외 ").append(u.size() - BASIC_ACCOUNTS).append("개(search_artifacts type=os_account)\n");
+            }
+        }
+        if (!services.isEmpty()) {
+            o.append("- 웹 · 서비스 계정 ").append(services.size()).append("개:\n");
+            Set<String> dup = new LinkedHashSet<>();
+            int n = 0;
+            for (CaseRecord r : services) {
+                String line = BrowsingAnalysis.clip(String.join(" · ", r.fields.values()), 100);
+                if (!dup.add(line)) {
+                    continue;
+                }
+                if (++n > BASIC_SERVICES) {
+                    o.append("  · … 외(search_artifacts type=service_account)\n");
+                    break;
+                }
+                o.append("  · ").append(line).append('\n');
+            }
+        }
+        return BrowsingAnalysis.clip(o.toString(), BASIC_MAX) + (o.length() > BASIC_MAX ? "\n" : "");
+    }
+
+    /** 마지막 로그인 시각(대표 시각이 생성 시각이면 0). */
+    private static long lastLogin(CaseRecord r) {
+        return r.time > 0 && !"Date Created".equals(r.timeName) ? r.time : 0;
+    }
+
+    private String accountLine(CaseRecord r) {
+        StringBuilder o = new StringBuilder();
+        o.append(r.fields.getOrDefault("Login Name", "(이름 없음)"));
+        String full = r.fields.getOrDefault("Full Name", "");
+        if (!full.isEmpty() && !full.equalsIgnoreCase(o.toString())) {
+            o.append(" (").append(full).append(')');
+        }
+        String sid = r.fields.getOrDefault("Address", "");
+        int dash = sid.lastIndexOf('-');
+        if (sid.startsWith("S-1-5-21-") && dash > 0) {
+            o.append(" RID ").append(sid.substring(dash + 1));
+        }
+        String type = r.fields.getOrDefault("Type", "");
+        if (!type.isEmpty()) {
+            o.append(" · ").append(type);
+        }
+        String status = r.fields.getOrDefault("Status", "");
+        if (!status.isEmpty() && !"active".equalsIgnoreCase(status)) {
+            o.append(" · ").append(status);
+        }
+        long login = lastLogin(r);
+        if (login > 0) {
+            o.append(" · 마지막 로그인 ").append(fmt.apply(login));
+        }
+        String count = r.fields.getOrDefault("Count", "");
+        if (count.matches("\\d+")) {
+            o.append(" · 로그인 ").append(count).append("회");
+        }
+        Long created = "Date Created".equals(r.timeName) && r.time > 0 ? Long.valueOf(r.time) : r.times.get("Date Created");
+        if (created != null && created > 0) {
+            o.append(" · 생성 ").append(fmt.apply(created));
+        }
+        return o.toString();
+    }
+
     /**
      * type 인자에 맞는 종류 이름들. "prog_run" · "TSK_PROG_RUN" · "Run Programs" 를 다 받고, 정확히 맞는 게 없으면
      * 종류 이름 · 표시 이름에 들어 있는 것을 고른다. 빈 값이나 "any" 면 null(= 모든 종류).
@@ -113,6 +236,10 @@ final class OtherArtifacts {
         {Pattern.compile("usb|유에스비|외장\\s*(하드|디스크|저장)|이동식|저장\\s*장치|장치\\s*연결|연결(한|된)\\s*장치|꽂"),
             new String[]{"device_attached"}},
         {Pattern.compile("실행|프리\\s*패치|prefetch|구동"), new String[]{"prog_run"}},
+        {Pattern.compile("운영\\s*체제|윈도우\\s*(버전|정보|설치)|컴퓨터\\s*이름|pc\\s*이름|호스트\\s*이름|소유자"
+                + "|os\\s*(정보|버전|설치)|(설치|포맷)\\s*(일|날짜|시각)"), new String[]{"os_info"}},
+        {Pattern.compile("누구\\s*(거|꺼|것|의)|사용자\\s*(계정|이름|목록)|주인|로그온|로그인\\s*(기록|시각|횟수)"),
+            new String[]{"os_account", "os_info"}},
         {Pattern.compile("설치|인스톨|install"), new String[]{"installed_prog"}},
         {Pattern.compile("최근\\s*(문서|파일|항목)|열어\\s*본|열람|바로\\s*가기|lnk|점프\\s*리스트|jump\\s*list"),
             new String[]{"recent_obj"}},

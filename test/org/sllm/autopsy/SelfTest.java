@@ -110,6 +110,7 @@ public final class SelfTest {
         semantic(a);
         others();
         crossRules();
+        basicInfo();
         ranking();
         kinds();
 
@@ -769,6 +770,68 @@ public final class SelfTest {
         r.add(other("TSK_INSTALLED_PROG", "Installed Programs", at(3, 11, 23, 44), "Program Name", "CCleaner 6.24",
                 "C:/Windows/System32/config/SOFTWARE", 105));
         return r;
+    }
+
+    private static void basicInfo() {
+        List<CaseRecord> o = new ArrayList<>();
+        Map<String, String> os = new java.util.LinkedHashMap<>();
+        os.put("Program Name", "Windows 10 Pro");
+        os.put("Name", "KIM-PC");
+        os.put("Owner", "kim");
+        os.put("Temporary Files Directory", "C:\\Users\\kim\\AppData\\Local\\Temp");
+        o.add(new CaseRecord("TSK_OS_INFO", "Operating System Information", at(1, 5, 10, 0), "Date/Time", os,
+                new java.util.LinkedHashMap<>(), "SOFTWARE", 501));
+        o.add(new CaseRecord("TSK_OS_INFO", "Operating System Information", at(1, 5, 10, 0), "Date/Time",
+                new java.util.LinkedHashMap<>(os), new java.util.LinkedHashMap<>(), "SOFTWARE", 502));
+        o.add(account("Administrator", "Interactive", "Disabled", 0, at(1, 5, 10, 0)));
+        o.add(account("kim", "Interactive", "Active", at(3, 15, 9, 0), at(1, 5, 10, 5)));
+        o.add(account("SYSTEM", "Service", "Active", 0, 0));
+        Map<String, String> sv = new java.util.LinkedHashMap<>();
+        sv.put("URL", "https://accounts.google.com");
+        sv.put("Username", "kim.example@gmail.com");
+        o.add(new CaseRecord("TSK_SERVICE_ACCOUNT", "Web Accounts", at(2, 1, 9, 0), "Date/Time", sv,
+                new java.util.LinkedHashMap<>(), "Login Data", 503));
+        BrowsingAnalysis a = new BrowsingAnalysis(sample(), o, KST);
+        String sys = a.systemPrompt(null);
+        int b = sys.indexOf("[시스템 · 계정]");
+        check("지시문에 시스템 · 계정 블록(개요 앞)", b >= 0 && b < sys.indexOf("[기타 아티팩트]"));
+        String block = sys.substring(b, sys.indexOf("[기타 아티팩트]"));
+        check("OS 정보: 제품 · 컴퓨터 이름 · 설치 시각, 긴 경로는 빼고 중복은 한 번",
+                block.contains("Windows 10 Pro") && block.contains("KIM-PC") && block.contains("2024-01-05 10:00")
+                && !block.contains("AppData") && block.indexOf("OS 정보") == block.lastIndexOf("OS 정보"));
+        int kim = block.indexOf("· kim");
+        int admin = block.indexOf("Administrator");
+        int system = block.indexOf("SYSTEM");
+        check("OS 계정: 사용자 계정 먼저 · 최근 로그인 순, 서비스 계정은 뒤", block.contains("OS 계정 3개(사용자 계정 2개)")
+                && kim >= 0 && kim < admin && admin < system);
+        check("OS 계정 줄: RID · 마지막 로그인 · 생성 · 비활성 표시", block.contains("RID 1001")
+                && block.contains("마지막 로그인 2024-03-15 09:00") && block.contains("생성 2024-01-05 10:05")
+                && block.contains("Disabled"));
+        check("웹 · 서비스 계정", block.contains("웹 · 서비스 계정 1개") && block.contains("kim.example@gmail.com"));
+        check("PC 주인 질문 → OS 계정 선조회", hasCall(a.prefetch("이 pc 누구 거야?"), "search_artifacts", "os_account"));
+        check("윈도우 설치일 질문 → OS 정보 선조회", hasCall(a.prefetch("윈도우 설치 날짜가 언제야?"), "search_artifacts",
+                "os_info"));
+        check("아티팩트가 아닌 OS 계정은 근거 링크에서 빠짐",
+                Evidence.match("kim 계정 마지막 로그인은 2024-03-15 09:00", new ArrayList<>(o),
+                        t -> java.time.Instant.ofEpochSecond(t).atZone(KST).toLocalDateTime().toString().replace('T', ' '))
+                        .stream().noneMatch(i -> i.artifactId <= 0));
+        check("관련 종류가 없으면 블록 없음", !new BrowsingAnalysis(sample(), otherSample(), KST).systemPrompt(null)
+                .contains("[시스템 · 계정]"));
+    }
+
+    private static CaseRecord account(String login, String type, String status, long lastLogin, long created) {
+        Map<String, String> f = new java.util.LinkedHashMap<>();
+        f.put("Login Name", login);
+        f.put("Address", "S-1-5-21-111-222-333-" + (login.equals("kim") ? 1001 : 500));
+        f.put("Type", type);
+        f.put("Status", status);
+        Map<String, Long> t = new java.util.LinkedHashMap<>();
+        long time = lastLogin > 0 ? lastLogin : created;
+        String name = lastLogin > 0 ? "Last Login" : created > 0 ? "Date Created" : "";
+        if (lastLogin > 0 && created > 0) {
+            t.put("Date Created", created);
+        }
+        return new CaseRecord("TSK_OS_ACCOUNT", "OS Accounts", time, name, f, t, "", 0);
     }
 
     private static CaseRecord other(String type, String label, long time, String field, String value, String source,

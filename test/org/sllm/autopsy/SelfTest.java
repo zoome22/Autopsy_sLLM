@@ -46,6 +46,8 @@ public final class SelfTest {
         check("host_activity 가 방문 기록 누락을 알림", host.contains("project_backup.zip"));
         check("모르는 도구는 오류 문구", a.runTool("nope", "{}").contains("nope"));
 
+        contextFit(a);
+
         // 대화 보조
         String para = "같은 문단이 계속 반복됩니다. 이 문장은 반복 감지 시험용으로 충분히 길어야 합니다. ".repeat(12);
         check("반복 감지", ChatAgent.repetitionCut(para) > 0);
@@ -123,6 +125,98 @@ public final class SelfTest {
             return false;
         } catch (IllegalArgumentException ex) {
             return true;
+        }
+    }
+
+    /** 컨텍스트 맞추기: 줄이는 순서 · 오류 해석 · 가짜 서버의 '컨텍스트 초과' 에서 줄여 다시 보내기. */
+    private static void contextFit(BrowsingAnalysis a) throws Exception {
+        List<Map<String, Object>> m = new java.util.ArrayList<>();
+        m.add(MiniJson.obj("role", "system", "content", "S".repeat(100)));
+        m.add(MiniJson.obj("role", "user", "content", "옛 질문"));
+        m.add(MiniJson.obj("role", "assistant", "content", "옛 답".repeat(500)));
+        m.add(MiniJson.obj("role", "user", "content", "지금 질문"));
+        m.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "a"))));
+        m.add(MiniJson.obj("role", "tool", "tool_call_id", "a", "content", "앞선 결과 줄\n".repeat(400)));
+        m.add(MiniJson.obj("role", "assistant", "content", null, "tool_calls", List.of(MiniJson.obj("id", "b"))));
+        m.add(MiniJson.obj("role", "tool", "tool_call_id", "b", "content", "최근 결과 줄\n".repeat(300)));
+        int turn = ContextFit.fit(m, 3, 4000, 0);
+        check("맞추기: 지난 턴부터 버림", turn == 1 && "지금 질문".equals(m.get(1).get("content")));
+        check("맞추기: 앞선 도구 결과를 줄임", ((String) m.get(3).get("content")).contains("앞선 조회 결과라 줄임"));
+        check("맞추기: 최근 결과는 그대로", !((String) m.get(5).get("content")).contains("줄임"));
+        check("맞추기: 예산 안", ContextFit.size(m) <= 4000);
+        ContextFit.fit(m, turn, 1200, 0);
+        check("맞추기: 그래도 넘치면 최근 결과도 잘라 예산 안", ContextFit.size(m) <= 1200
+                && ((String) m.get(5).get("content")).contains("뒷부분을 줄임"));
+        check("맞추기: 도구 결과 짝은 남김", m.size() == 6 && "b".equals(m.get(5).get("tool_call_id")));
+
+        int[] e = ContextFit.exceeded("HTTP 400: {\"error\":{\"code\":400,\"message\":\"the request exceeds the available "
+                + "context size, try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":16400,\"n_ctx\":16384}}");
+        check("오류 해석: llama.cpp 컨텍스트 초과", e != null && e[0] == 16400 && e[1] == 16384);
+        check("오류 해석: 글 형식", ContextFit.exceeded("HTTP 400: the request (16400 tokens) exceeds the available "
+                + "context size (16384 tokens)")[0] == 16400);
+        check("오류 해석: 다른 오류는 아님", ContextFit.exceeded("HTTP 500: model not found") == null);
+        check("답변 몫: 16384 → 4096, 4096 → 1024", ChatAgent.replyTokens(16384) == 4096 && ChatAgent.replyTokens(4096) == 1024);
+
+        // 가짜 서버: 프롬프트(내용 글자 + 도구 정의)가 n_ctx 를 넘으면 llama.cpp 와 같은 400 오류, 아니면 짧은 답 + usage
+        String sys = a.systemPrompt(null);
+        int tools = MiniJson.stringify(a.toolDefinitions()).length();
+        int nCtx = sys.length() + tools + 9000;
+        int[] seen = new int[3]; // 거절, 성공, 받은 프롬프트 최대
+        com.sun.net.httpserver.HttpServer srv = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/v1/chat/completions", x -> {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = (Map<String, Object>) MiniJson.parse(
+                    new String(x.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            @SuppressWarnings("unchecked")
+            long n = ContextFit.size((List<Map<String, Object>>) body.get("messages"))
+                    + (body.get("tools") == null ? 0 : MiniJson.stringify(body.get("tools")).length());
+            byte[] out;
+            if (n + ((Number) body.get("max_tokens")).longValue() > nCtx) {
+                seen[0]++;
+                out = ("{\"error\":{\"code\":400,\"message\":\"the request exceeds the available context size\","
+                        + "\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":" + n + ",\"n_ctx\":" + nCtx + "}}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                x.sendResponseHeaders(400, out.length);
+            } else {
+                seen[1]++;
+                seen[2] = (int) Math.max(seen[2], n);
+                out = ("data: {\"choices\":[{\"delta\":{\"content\":\"답입니다\"}}]}\n\n"
+                        + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":" + n + "}}\n\ndata: [DONE]\n\n")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                x.sendResponseHeaders(200, out.length);
+            }
+            x.getResponseBody().write(out);
+            x.close();
+        });
+        srv.start();
+        try {
+            LlmClient client = new LlmClient("http://127.0.0.1:" + srv.getAddress().getPort(), "");
+            // 설정의 컨텍스트가 서버보다 크게 잡힌 상황(서버가 알려 준 n_ctx 로 고쳐야 함)
+            ChatAgent agent = new ChatAgent(client, a, "", sys, nCtx * 3, 0.2);
+            List<String> notices = new java.util.ArrayList<>();
+            ChatAgent.Listener quiet = new ChatAgent.Listener() {
+                public void onReasoning(String t) { }
+                public void onToken(String t) { }
+                public void onTool(String n, Object ar) { }
+                public void onToolResult(String n, String s) { }
+                public void onNotice(String t) { notices.add(t); }
+            };
+            String[] qs = {"메가에서 뭐 받고 그 전후로 뭐 했어?", "기록 삭제 정황 있어?", "3월 11일 밤에 뭐 했어?",
+                "ccleaner 검색 기록 보여줘", "메가에서 받은 파일 다시 정리해줘", "3월 11일 밤 기록 다시 보여줘",
+                "기록 삭제 정황 다시 정리해줘", "구글에서 뭐 검색했어?"};
+            int done = 0;
+            for (String q : qs) {
+                if (agent.ask(q, false, quiet) == ChatAgent.Outcome.DONE) {
+                    done++;
+                }
+            }
+            check("컨텍스트 초과: 서버가 거절하면 줄여서 다시 보냄 (최대 " + seen[2] + "/" + nCtx + ")", seen[0] >= 1
+                    && notices.stream().anyMatch(t -> t.contains("줄여 다시")));
+            check("컨텍스트 초과: 질문이 모두 답을 받음 (" + done + "/" + qs.length + ")", done == qs.length);
+            check("컨텍스트 초과: 한 번 배운 뒤로는 거절 없음 (거절 " + seen[0] + "번)", seen[0] <= 2);
+        } finally {
+            srv.stop(0);
         }
     }
 

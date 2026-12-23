@@ -224,6 +224,10 @@ final class LlmClient {
                     new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while (!cancelled && !stopped && (line = r.readLine()) != null) {
+                    if (line.startsWith("error:")) {
+                        // llama.cpp 가 스트림 중에 알리는 오류(예: 컨텍스트 초과)
+                        throw new IOException("HTTP 500: " + BrowsingAnalysis.clip(line.substring(6).trim(), 600));
+                    }
                     if (!line.startsWith("data:")) {
                         continue;
                     }
@@ -236,6 +240,9 @@ final class LlmClient {
                         v = MiniJson.parse(data);
                     } catch (RuntimeException ex) {
                         continue;
+                    }
+                    if (v instanceof Map && ((Map<String, Object>) v).get("error") != null) {
+                        throw new IOException("HTTP 500: " + BrowsingAnalysis.clip(data, 600));
                     }
                     if (v instanceof Map) {
                         onChunk.accept((Map<String, Object>) v);

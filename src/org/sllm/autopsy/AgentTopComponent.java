@@ -50,6 +50,8 @@ import org.sleuthkit.autopsy.casemodule.Case;
 import org.sleuthkit.autopsy.casemodule.NoCurrentCaseException;
 import org.sleuthkit.autopsy.coreutils.TimeZoneUtils;
 import org.sleuthkit.autopsy.directorytree.DirectoryTreeTopComponent;
+import org.sleuthkit.autopsy.ingest.IngestManager;
+import org.sleuthkit.autopsy.ingest.events.DataSourceAnalysisEvent;
 import org.sleuthkit.datamodel.BlackboardArtifact;
 import org.sleuthkit.datamodel.Content;
 import org.sleuthkit.datamodel.SleuthkitCase;
@@ -121,10 +123,29 @@ public final class AgentTopComponent extends TopComponent {
     private long conversationDs = Long.MIN_VALUE;
 
     private final PropertyChangeListener caseListener = evt -> {
-        if (evt.getNewValue() == null) { // 케이스 닫힘
+        if (Case.Events.DATA_SOURCE_ADDED.toString().equals(evt.getPropertyName())) {
+            SwingUtilities.invokeLater(this::loadDataSources); // 새 데이터 소스를 목록에
+        } else if (evt.getNewValue() == null) { // 케이스 닫힘
             SwingUtilities.invokeLater(this::close);
         }
     };
+    /** 데이터 소스 하나의 인제스트가 끝나면(취소 포함) 그 자료를 다시 읽는다. */
+    private final PropertyChangeListener ingestListener = evt -> {
+        if (evt instanceof DataSourceAnalysisEvent) {
+            Content ds = ((DataSourceAnalysisEvent) evt).getDataSource();
+            if (ds != null) {
+                long id = ds.getId();
+                SwingUtilities.invokeLater(() -> ingestFinished(id));
+            }
+        }
+    };
+    private static final EnumSet<Case.Events> CASE_EVENTS = EnumSet.of(Case.Events.CURRENT_CASE, Case.Events.DATA_SOURCE_ADDED);
+    private static final EnumSet<IngestManager.IngestJobEvent> INGEST_EVENTS =
+            EnumSet.of(IngestManager.IngestJobEvent.DATA_SOURCE_ANALYSIS_COMPLETED);
+    /** 답변 · 준비 중에 인제스트가 끝났다: 그 일이 끝나면 다시 읽는다. */
+    private boolean reloadPending;
+    /** 이번 준비는 인제스트 뒤 다시 읽기다: 새 에이전트가 지난 대화를 이어받는다. */
+    private boolean carryConversation;
 
     private static final class DataSourceItem {
         final long key; // -1 = 전체
@@ -143,7 +164,7 @@ public final class AgentTopComponent extends TopComponent {
 
     private AgentTopComponent() {
         setName("sLLM 분석 도우미");
-        setToolTipText("LLM 과 대화하며 브라우저 아티팩트를 분석합니다");
+        setToolTipText("LLM 과 대화하며 케이스 아티팩트를 분석합니다");
         buildUi();
     }
 
@@ -185,7 +206,10 @@ public final class AgentTopComponent extends TopComponent {
 
     @Override
     protected void componentOpened() {
-        Case.addEventTypeSubscriber(EnumSet.of(Case.Events.CURRENT_CASE), caseListener);
+        Case.addEventTypeSubscriber(CASE_EVENTS, caseListener);
+        IngestManager.getInstance().addIngestJobEventListener(INGEST_EVENTS, ingestListener);
+        reloadPending = false;
+        carryConversation = false;
         transcript.clear();
         transcript.block(Transcript.Kind.SYSTEM,
                 "Autopsy 가 찾은 아티팩트(웹 기록 · 프로그램 실행 · USB · 설치 프로그램 · 최근 문서 등)를 LLM 에게 물어볼 수 있습니다.\n"
@@ -202,7 +226,8 @@ public final class AgentTopComponent extends TopComponent {
 
     @Override
     protected void componentClosed() {
-        Case.removeEventTypeSubscriber(EnumSet.of(Case.Events.CURRENT_CASE), caseListener);
+        Case.removeEventTypeSubscriber(CASE_EVENTS, caseListener);
+        IngestManager.getInstance().removeIngestJobEventListener(INGEST_EVENTS, ingestListener);
         epoch++;
         if (agent != null) {
             agent.cancel();
@@ -400,18 +425,63 @@ public final class AgentTopComponent extends TopComponent {
         });
     }
 
+    /** 데이터 소스 목록을 채운다. 고른 것이 있으면 그대로 둔다(데이터 소스를 새로 추가했을 때도 부른다). */
     private void loadDataSources() {
+        DataSourceItem sel = (DataSourceItem) dataSources.getSelectedItem();
         quiet = true;
         try {
             dataSources.removeAllItems();
             dataSources.addItem(new DataSourceItem(-1, "전체"));
             for (Content ds : Case.getCurrentCaseThrows().getDataSources()) {
-                dataSources.addItem(new DataSourceItem(ds.getId(), ds.getName()));
+                DataSourceItem it = new DataSourceItem(ds.getId(), ds.getName());
+                dataSources.addItem(it);
+                if (sel != null && sel.key == it.key) {
+                    dataSources.setSelectedItem(it);
+                }
             }
         } catch (NoCurrentCaseException | TskCoreException ex) {
             LOG.log(Level.WARNING, "sLLM: data source list failed", ex);
         } finally {
             quiet = false;
+        }
+    }
+
+    /**
+     * 데이터 소스 하나의 인제스트가 끝났다. 그 데이터 소스와 '전체' 의 읽어 둔 자료를 버리고, 지금 보고 있는 자료면
+     * 다시 읽는다(대화는 이어진다). 답변 · 준비 중이면 끝난 뒤에 읽는다.
+     */
+    private void ingestFinished(long dsId) {
+        for (long key : new long[]{dsId, -1}) {
+            BrowsingAnalysis old = analyses.remove(key);
+            if (old != null && old.semantic != null && !old.semantic.ready()) {
+                old.semantic.cancel();
+            }
+        }
+        DataSourceItem sel = (DataSourceItem) dataSources.getSelectedItem();
+        long cur = sel == null ? -1 : sel.key;
+        if (!isOpened() || (cur != dsId && cur != -1)) {
+            return;
+        }
+        if (state == State.GENERATING || state == State.BUSY) {
+            reloadPending = true;
+        } else if (state == State.READY || state == State.PROBLEM) {
+            reloadAfterIngest();
+        }
+    }
+
+    private void reloadAfterIngest() {
+        reloadPending = false;
+        boolean busy = IngestManager.getInstance().isIngestRunning();
+        transcript.block(Transcript.Kind.SYSTEM, "인제스트가 끝나 아티팩트를 다시 읽습니다. 대화는 이어집니다."
+                + (busy ? " (다른 인제스트가 아직 돌고 있어, 끝나면 한 번 더 읽습니다)" : ""));
+        carryConversation = agent != null && analysis != null;
+        prepare();
+    }
+
+    /** 미뤄 둔 다시 읽기가 있으면 한다(답변 · 준비가 끝난 뒤 부른다). */
+    private void runPendingReload() {
+        if (reloadPending && isOpened() && (state == State.READY || state == State.PROBLEM)) {
+            reloadAfterIngest();
         }
     }
 
@@ -481,6 +551,7 @@ public final class AgentTopComponent extends TopComponent {
                         List<String> local = SllmSettings.localModels();
                         fillModels(local, local.contains(SllmSettings.localModel()) ? SllmSettings.localModel() : "");
                     }
+                    carryConversation = false;
                     setState(State.PROBLEM);
                     status(RED, "준비하지 못했습니다 — 아래 메시지를 보세요."
                             + (models.getItemCount() > 1 ? " 다른 모델은 위 '모델' 목록에서 고를 수 있습니다." : ""), "다시 시도", AgentTopComponent.this::prepare);
@@ -526,12 +597,16 @@ public final class AgentTopComponent extends TopComponent {
         conn.notes.forEach(n -> transcript.block(Transcript.Kind.SYSTEM, n));
 
         if (p.data == null) {
+            carryConversation = false;
             setState(State.PROBLEM);
-            status(RED, "이 데이터 소스에 아티팩트가 없습니다. Recent Activity 등 인제스트를 돌린 뒤 다시 읽으세요.",
+            status(RED, IngestManager.getInstance().isIngestRunning()
+                    ? "아직 아티팩트가 없습니다. 인제스트가 끝나면 자동으로 다시 읽습니다."
+                    : "이 데이터 소스에 아티팩트가 없습니다. Recent Activity 등 인제스트를 돌린 뒤 다시 읽으세요.",
                     "다시 읽기", () -> {
                         analyses.remove(dsKey);
                         prepare();
                     });
+            runPendingReload();
             return;
         }
         analyses.put(dsKey, p.data);
@@ -550,8 +625,12 @@ public final class AgentTopComponent extends TopComponent {
             }
             long systemChars = ChatAgent.systemBudgetChars(conn.contextTokens,
                     MiniJson.stringify(analysis.toolDefinitions()).length());
+            ChatAgent previous = carryConversation ? agent : null;
             agent = new ChatAgent(client, analysis, conn.model, analysis.systemPrompt(template, systemChars),
                     conn.contextTokens, SllmSettings.temperature());
+            if (previous != null) {
+                agent.carryOver(previous);
+            }
             DataSourceItem ds = (DataSourceItem) dataSources.getSelectedItem();
             transcript.block(Transcript.Kind.SYSTEM, "자료: " + (ds == null ? "전체" : ds.label) + " — "
                     + analysis.inventory() + " · 시간대 " + analysis.digest.zoneId);
@@ -564,8 +643,10 @@ public final class AgentTopComponent extends TopComponent {
                         + "고급 설정에서 컨텍스트를 늘리세요.");
             }
             transcript.block(Transcript.Kind.REPORT, analysis.report().trim());
-            conversationId = 0;
-            int saved = savedCount(ds == null ? -1 : ds.key);
+            if (previous == null) {
+                conversationId = 0;
+            }
+            int saved = previous != null ? 0 : savedCount(ds == null ? -1 : ds.key);
             if (saved > 0) {
                 transcript.block(Transcript.Kind.SYSTEM, "이 데이터 소스에 저장된 대화가 " + saved
                         + "개 있습니다. '지난 대화…' 로 열어 이어 갈 수 있습니다.");
@@ -577,8 +658,14 @@ public final class AgentTopComponent extends TopComponent {
             transcript.block(Transcript.Kind.ERROR, "주의: 서버가 이 PC 밖(" + client.baseUrl()
                     + ")입니다. 질문과 조회 결과가 그 서버로 전송됩니다.");
         }
+        if (IngestManager.getInstance().isIngestRunning()) {
+            transcript.block(Transcript.Kind.SYSTEM, "인제스트가 아직 진행 중입니다. 지금까지 나온 아티팩트로 답하고, "
+                    + "인제스트가 끝나면 자동으로 다시 읽습니다.");
+        }
+        carryConversation = false;
         showReady(analysis.inventory());
         startSemantic(analysis);
+        runPendingReload();
     }
 
     /** 준비됨 상태와 초록 상태 줄. detail 은 모델 이름 뒤에 붙인다. */
@@ -812,6 +899,7 @@ public final class AgentTopComponent extends TopComponent {
                     }
                 }
                 showReady(String.format("마지막 답변 %.1f초", (System.currentTimeMillis() - started) / 1000.0));
+                runPendingReload();
             }
         }.execute();
     }

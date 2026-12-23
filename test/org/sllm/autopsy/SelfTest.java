@@ -271,6 +271,16 @@ public final class SelfTest {
                     && MiniJson.stringify(past.get(2).get("tool_calls")).contains("device_attached")
                     && String.valueOf(past.get(3).get("content")).startsWith("일치 1건\n(지난 질문에서 받은 결과의 요약만 남김")
                     && String.valueOf(past.get(4).get("content")).contains("SanDisk"));
+            // 인제스트 뒤 다시 읽기: 새 자료의 지시문 + 지난 기록 · 접어 둔 요약을 이어받음
+            agent.history().get(0).put("content", sys + ContextFit.MEMO_HEAD + "- Q: 첫 질문 → A: 첫 답");
+            ChatAgent fresh = new ChatAgent(client, a, "", "새 지시문", nCtx * 3, 0.2);
+            fresh.carryOver(agent);
+            List<Map<String, Object>> carried = fresh.history();
+            check("다시 읽기: 지난 대화를 이어받음", carried.size() == past.size()
+                    && String.valueOf(carried.get(4).get("content")).contains("SanDisk"));
+            check("다시 읽기: 지시문은 새 자료의 것, 앞선 대화 요약은 유지",
+                    String.valueOf(carried.get(0).get("content")).startsWith("새 지시문" + ContextFit.MEMO_HEAD)
+                    && String.valueOf(carried.get(0).get("content")).endsWith("첫 답"));
             agent.reset();
             String[] qs = {"메가에서 뭐 받고 그 전후로 뭐 했어?", "기록 삭제 정황 있어?", "3월 11일 밤에 뭐 했어?",
                 "ccleaner 검색 기록 보여줘", "메가에서 받은 파일 다시 정리해줘", "3월 11일 밤 기록 다시 보여줘",

@@ -160,6 +160,25 @@ final class ChatAgent {
         }
     }
 
+    /**
+     * 다시 읽은 자료로 만든 새 에이전트가 지난 대화를 이어받는다(인제스트가 끝나 아티팩트를 다시 읽을 때).
+     * 시스템 프롬프트는 새 자료의 것을 쓰고, 그 끝에 접어 둔 '앞선 대화 요약' 과 나머지 기록은 그대로 옮긴다.
+     */
+    synchronized void carryOver(ChatAgent old) {
+        List<Map<String, Object>> past = old.history();
+        reset();
+        if (past.isEmpty()) {
+            return;
+        }
+        String memo = ContextFit.memo(past.get(0));
+        if (!memo.isEmpty()) {
+            messages.get(0).put("content", system + ContextFit.MEMO_HEAD + memo);
+        }
+        for (int i = 1; i < past.size(); i++) {
+            messages.add(past.get(i));
+        }
+    }
+
     /** 지금 대화 기록의 사본(시험용). */
     synchronized List<Map<String, Object>> history() {
         return new ArrayList<>(messages);

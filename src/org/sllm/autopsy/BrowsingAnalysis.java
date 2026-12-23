@@ -121,7 +121,7 @@ final class BrowsingAnalysis {
                 continue;
             }
             if (BrowsingDigest.containsAf(r.url + " " + r.text)) {
-                ev.add(digest.time(r.time) + " [" + r.kind.label + "] " + clip(r.text.isEmpty() ? r.url : r.text, 100));
+                ev.add(digest.time(r.time) + " [" + r.kind.label + "] " + clip(r.text.isEmpty() ? WebRecord.readable(r.url) : r.text, 100));
                 if (ev.size() >= 8) {
                     break;
                 }
@@ -262,6 +262,25 @@ final class BrowsingAnalysis {
             + "[집계]\n{digest}\n{others}";
 
     String systemPrompt(String template) {
+        return systemPrompt(template, 0);
+    }
+
+    /**
+     * maxChars 안에 들도록 집계를 자세한 단계부터 그려 본다. 가장 짧은 단계도 넘으면 그것을 쓴다.
+     * 시스템 프롬프트는 대화 중에 줄일 수 없어서, 큰 케이스에서 대화 기록 몫을 남기려면 여기서 맞춰야 한다.
+     */
+    String systemPrompt(String template, long maxChars) {
+        String s = "";
+        for (int level = 0; level < BrowsingDigest.LEVELS; level++) {
+            s = systemPrompt(template, level);
+            if (s.length() <= maxChars) {
+                break;
+            }
+        }
+        return s;
+    }
+
+    private String systemPrompt(String template, int level) {
         String t = template == null || template.trim().isEmpty() ? DEFAULT_PROMPT : template;
         String other = others.isEmpty() ? "" : "\n" + others.overview();
         if (!t.contains("{others}")) {
@@ -270,7 +289,7 @@ final class BrowsingAnalysis {
         return t.replace("{others}", other)
                 .replace("{inventory}", inventory())
                 .replace("{zone}", digest.zoneId)
-                .replace("{digest}", digest.render(true));
+                .replace("{digest}", digest.render(true, level));
     }
 
     // ------------------------------------------------------------ 선조회
@@ -847,7 +866,8 @@ final class BrowsingAnalysis {
                 continue;
             }
             if (!keyword.isEmpty()
-                    && !(r.url + "\n" + r.text + "\n" + r.host).toLowerCase(Locale.ROOT).contains(keyword)) {
+                    && !(r.url + "\n" + WebRecord.readable(r.url) + "\n" + r.text + "\n" + r.host)
+                            .toLowerCase(Locale.ROOT).contains(keyword)) {
                 continue;
             }
             if (from != null || to != null) {
@@ -895,7 +915,7 @@ final class BrowsingAnalysis {
             o.append(" | ").append(clip(r.text, 120));
         }
         if (!r.url.isEmpty()) {
-            o.append(" | ").append(clip(r.url, 160));
+            o.append(" | ").append(clip(WebRecord.readable(r.url), 160));
         }
         if (!r.extra.isEmpty()) {
             o.append(" | ").append(clip(r.extra, 80));
@@ -971,7 +991,7 @@ final class BrowsingAnalysis {
                 line.append(" | ").append(clip(r.text, 100));
             }
             if (!r.url.isEmpty()) {
-                line.append(" | ").append(clip(r.url, 140));
+                line.append(" | ").append(clip(WebRecord.readable(r.url), 140));
             }
             line.append('\n');
             if (o.length() + line.length() > TOOL_RESULT_LIMIT) {
@@ -1226,8 +1246,9 @@ final class BrowsingAnalysis {
             }
             Set<String> sm = samples.computeIfAbsent(r.kind, k -> new LinkedHashSet<>());
             // 예시에는 제목 · 검색어 · 파일 경로와 함께 URL 도 싣는다(주소를 묻는 질문이 많다)
-            String sample = r.text.isEmpty() ? r.url
-                    : r.url.isEmpty() || r.kind == WebRecord.Kind.COOKIE ? r.text : r.text + " | " + r.url;
+            String url = WebRecord.readable(r.url);
+            String sample = r.text.isEmpty() ? url
+                    : url.isEmpty() || r.kind == WebRecord.Kind.COOKIE ? r.text : r.text + " | " + url;
             if (!sample.isEmpty() && sm.size() < 8) {
                 sm.add(clip(sample, 200));
             }
@@ -1323,7 +1344,7 @@ final class BrowsingAnalysis {
         for (int i = 0; i < n; i++) {
             BrowsingDigest.Rank e = v.get(i);
             StringBuilder line = new StringBuilder();
-            line.append(i + 1).append(". ").append(byDomain ? e.key : clip(e.key, 300)).append("  ").append(e.visits).append("회");
+            line.append(i + 1).append(". ").append(byDomain ? e.key : clip(WebRecord.readable(e.key), 300)).append("  ").append(e.visits).append("회");
             if (!byDomain && !e.title.isEmpty()) {
                 line.append(" | ").append(clip(e.title, 80));
             }

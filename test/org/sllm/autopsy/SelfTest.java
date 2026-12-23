@@ -48,6 +48,7 @@ public final class SelfTest {
 
         contextFit(a);
         conversations();
+        compactPrompt();
 
         // 대화 보조
         String para = "같은 문단이 계속 반복됩니다. 이 문장은 반복 감지 시험용으로 충분히 길어야 합니다. ".repeat(12);
@@ -342,6 +343,52 @@ public final class SelfTest {
         r.add(rec(WebRecord.Kind.DOWNLOAD, at(3, 11, 23, 42), "https://download.ccleaner.com/ccsetup624.exe",
                 "C:\\Users\\kim\\Downloads\\ccsetup624.exe", id++));
         return r;
+    }
+
+    /** 큰 케이스의 시스템 프롬프트: 인코딩된 주소를 풀고, 같은 파일은 한 줄로, 컨텍스트에 맞춰 목록을 줄인다. */
+    private static void compactPrompt() {
+        String enc = "file:///C:/Users/kim/%EC%83%88%20%ED%8F%B4%EB%8D%94/%EB%B3%B4%EA%B3%A0%EC%84%9C.docx";
+        check("주소 풀기: 퍼센트 인코딩 한글", WebRecord.readable(enc).equals("file:///C:/Users/kim/새 폴더/보고서.docx"));
+        check("주소 풀기: 깨진 인코딩 · + 는 그대로", WebRecord.readable("https://a.com/%ZZ").equals("https://a.com/%ZZ")
+                && WebRecord.readable("https://a.com/?q=a+b").equals("https://a.com/?q=a+b")
+                && WebRecord.readable("https://a.com/%FF%FE").equals("https://a.com/%FF%FE"));
+
+        List<WebRecord> r = sample();
+        long id = 1000;
+        for (int i = 0; i < 9; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 12, 10, i), enc, "보고서", id++));
+        }
+        for (int i = 0; i < 40; i++) {
+            r.add(rec(WebRecord.Kind.HISTORY, at(3, 13, 9, i), "https://site" + i + ".example" + i + ".com/p", "사이트 " + i, id++));
+            r.add(rec(WebRecord.Kind.SEARCH, at(3, 13, 10, i), "https://www.google.com/", "검색어 " + i, id++));
+        }
+        BrowsingAnalysis a = new BrowsingAnalysis(r, KST);
+        String full = a.systemPrompt(null);
+        String local = full.substring(full.indexOf("[로컬 파일 열람"));
+        local = local.substring(0, local.indexOf("\n\n"));
+        check("집계: 같은 로컬 파일은 한 줄 + 횟수", local.contains("file:///C:/Users/kim/새 폴더/보고서.docx  9회")
+                && local.indexOf("보고서.docx") == local.lastIndexOf("보고서.docx") && !full.contains("%EC"));
+        check("집계: 처음 · 마지막이 같으면 시각 한 번", full.contains("example39.com  1회  (2024-03-13 09:39)"));
+        check("집계: 같은 날 기간은 날짜 한 번", full.contains("google.com  2회  (2024-03-11 22:10~23:40)"));
+        check("집계: 쿠키 머리말은 도메인 수", full.contains("[쿠키 — 1건 · 도메인 1개"));
+        check("집계: 넉넉하면 전체 그대로", a.systemPrompt(null, Long.MAX_VALUE).equals(full) && !full.contains("상위 25개만"));
+        String small = a.systemPrompt(null, 1);
+        check("집계: 모자라면 목록을 줄이고 줄였다고 적음", small.length() < full.length()
+                && small.contains("상위 6개만 — 나머지는 도구로 조회"));
+        long mid = a.systemPrompt(null, full.length() - 1).length();
+        check("집계: 한 단계만 줄여도 되면 중간 단계", mid < full.length() && mid > small.length());
+        long b16 = ChatAgent.systemBudgetChars(16384, 5000);
+        check("시스템 몫: 컨텍스트가 크면 더 큼", b16 > 3000 && ChatAgent.systemBudgetChars(32768, 5000) > b16
+                && ChatAgent.systemBudgetChars(4096, 5000) == 0);
+        check("근거: 풀어 쓴 주소로도 순위 항목을 찾음", Evidence.anchorNamed(
+                "가장 많이 연 파일은 file:///c:/users/kim/새 폴더/보고서.docx 입니다", enc.toLowerCase()));
+        String found = a.runTool("search_records", "{\"keyword\":\"새 폴더\"}");
+        a.startTurn();
+        String top = a.runTool("top_visited", "{\"unit\":\"page\"}");
+        check("방문 순위: 주소를 풀어서 보여 줌", top.contains("새 폴더/보고서.docx  9회") && !top.contains("%EC"));
+        check("방문 순위: 풀어 쓴 주소를 옮긴 답은 순위를 다 옮긴 것으로", a.missingRanking(
+                top.replaceAll("(?m)^\\d+\\. ", "- ")) == null);
+        check("도구: 풀어 쓴 주소로 찾고 풀어서 보여 줌", found.contains("새 폴더/보고서.docx") && !found.contains("%EC"));
     }
 
     private static WebRecord rec(WebRecord.Kind kind, long time, String url, String text, long id) {

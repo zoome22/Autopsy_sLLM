@@ -159,12 +159,18 @@ final class Evidence {
     static Set<String> nameVariants(String key) {
         Set<String> v = new LinkedHashSet<>();
         v.add(key);
-        int p = key.indexOf("://");
-        if (p > 0) {
-            String bare = key.substring(p + 3);
-            v.add(bare);
-            if (bare.startsWith("www.")) {
-                v.add(bare.substring(4));
+        String readable = WebRecord.readable(key).toLowerCase(Locale.ROOT);
+        if (!readable.equals(key)) {
+            v.add(readable); // 집계 · 도구 결과에는 퍼센트 인코딩을 푼 주소가 실린다
+        }
+        for (String s : new ArrayList<>(v)) {
+            int p = s.indexOf("://");
+            if (p > 0) {
+                String bare = s.substring(p + 3);
+                v.add(bare);
+                if (bare.startsWith("www.")) {
+                    v.add(bare.substring(4));
+                }
             }
         }
         for (String s : new ArrayList<>(v)) {

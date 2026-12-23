@@ -52,9 +52,20 @@ final class ChatAgent {
     /** 답변 몫(max_tokens). 생각 단계도 여기서 쓴다. */
     private final int replyTokens;
     /**
-     * 글자당 토큰. 처음엔 한국어 기준 1.0 으로 넉넉히 잡고, 서버가 알려 준 실제 토큰 수(usage)로 고쳐 간다.
+     * 글자당 토큰. 처음엔 EST_TOKENS_PER_CHAR 로 잡고, 서버가 알려 준 실제 토큰 수(usage)로 고쳐 간다.
      */
-    private volatile double tokensPerChar = 1.0;
+    private volatile double tokensPerChar = EST_TOKENS_PER_CHAR;
+    /**
+     * 첫 요청 전 글자당 토큰 추정. Qwen 계열로 실제 케이스(dfs)를 재 보니 지시문 · 집계 0.62, 도구 정의 0.27,
+     * 합쳐 0.55 안팎. 조금 넉넉히 잡는다(넘치면 서버 오류를 보고 줄여서 다시 보낸다).
+     */
+    static final double EST_TOKENS_PER_CHAR = 0.7;
+    /** 시스템 프롬프트(지시문 · 집계)의 글자당 토큰. 실측 0.58~0.62. 집계 단계를 고를 때만 쓴다. */
+    static final double EST_SYSTEM_TOKENS_PER_CHAR = 0.6;
+    /** 도구 정의(JSON, 영문 위주)의 글자당 토큰 추정. 실측 0.27. */
+    static final double EST_TOOL_TOKENS_PER_CHAR = 0.35;
+    /** 시스템 프롬프트 + 도구 정의가 쓸 수 있는 몫: 답변 몫을 뺀 컨텍스트의 절반. 나머지는 대화 기록. */
+    private static final double SYSTEM_SHARE = 0.5;
     private final double temperature;
     private final List<Map<String, Object>> messages = new ArrayList<>();
     /** 도구 호출을 거절한 모델. 이 모델에는 도구 없이, 조회 결과를 글로 붙여 보낸다. */
@@ -80,9 +91,24 @@ final class ChatAgent {
         return Math.max(1024, Math.min(MAX_TOKENS, contextTokens / 4));
     }
 
-    /** 집계만으로 컨텍스트를 거의 다 쓰는지. */
+    /** 집계(시스템 프롬프트 + 도구 정의)만으로 컨텍스트를 거의 다 써서 대화 기록 몫이 MIN_HISTORY 도 안 남는지. */
     boolean systemTooLarge(int contextTokens) {
-        return (long) contextTokens - replyTokens(contextTokens) - MARGIN - system.length() < MIN_HISTORY;
+        long fixed = (long) (system.length() * tokensPerChar + toolChars() * EST_TOOL_TOKENS_PER_CHAR);
+        return (long) contextTokens - replyTokens(contextTokens) - MARGIN - fixed < MIN_HISTORY;
+    }
+
+    private long toolChars() {
+        return data == null ? 0 : MiniJson.stringify(data.toolDefinitions()).length();
+    }
+
+    /**
+     * 시스템 프롬프트에 줄 수 있는 글자 수. 답변 몫을 뺀 컨텍스트의 SYSTEM_SHARE 에서 도구 정의 몫을 뺀다.
+     * BrowsingAnalysis.systemPrompt(template, 이 값) 으로 집계 단계를 고른다.
+     */
+    static long systemBudgetChars(int contextTokens, long toolChars) {
+        long usable = (long) contextTokens - replyTokens(contextTokens) - MARGIN;
+        double tokens = usable * SYSTEM_SHARE - toolChars * EST_TOOL_TOKENS_PER_CHAR;
+        return Math.max(0, (long) (tokens / EST_SYSTEM_TOKENS_PER_CHAR));
     }
 
     /** 대화 기록에 쓸 수 있는 글자 수(시스템 프롬프트 포함). */

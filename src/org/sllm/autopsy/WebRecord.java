@@ -99,6 +99,25 @@ final class WebRecord {
         return s;
     }
 
+    /**
+     * 사람이 읽는 URL: %EC%83%88 같은 퍼센트 인코딩을 UTF-8 로 풀어 쓴다(+ 는 그대로). 한글 주소는 풀면
+     * 토큰이 1/3 남짓으로 준다. 풀 수 없는 값이면 원래 문자열.
+     */
+    static String readable(String url) {
+        if (url == null) {
+            return "";
+        }
+        if (url.indexOf('%') < 0) {
+            return url;
+        }
+        try {
+            String d = java.net.URLDecoder.decode(url.replace("+", "%2B"), java.nio.charset.StandardCharsets.UTF_8);
+            return d.indexOf('\uFFFD') >= 0 ? url : d.replaceAll("[\\r\\n\\t]", " ");
+        } catch (IllegalArgumentException ex) {
+            return url;
+        }
+    }
+
     static String schemeOf(String url) {
         int p = url.indexOf(':');
         if (p <= 0) {

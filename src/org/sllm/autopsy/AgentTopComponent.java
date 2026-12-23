@@ -548,11 +548,17 @@ public final class AgentTopComponent extends TopComponent {
             } catch (IOException ex) {
                 transcript.block(Transcript.Kind.ERROR, "지시문 파일을 읽지 못해 기본 지시문을 씁니다: " + ex.getMessage());
             }
-            agent = new ChatAgent(client, analysis, conn.model, analysis.systemPrompt(template),
+            long systemChars = ChatAgent.systemBudgetChars(conn.contextTokens,
+                    MiniJson.stringify(analysis.toolDefinitions()).length());
+            agent = new ChatAgent(client, analysis, conn.model, analysis.systemPrompt(template, systemChars),
                     conn.contextTokens, SllmSettings.temperature());
             DataSourceItem ds = (DataSourceItem) dataSources.getSelectedItem();
             transcript.block(Transcript.Kind.SYSTEM, "자료: " + (ds == null ? "전체" : ds.label) + " — "
                     + analysis.inventory() + " · 시간대 " + analysis.digest.zoneId);
+            if (systemChars < analysis.systemPrompt(template).length()) {
+                transcript.block(Transcript.Kind.SYSTEM, "컨텍스트(" + conn.contextTokens + " 토큰)에 맞춰 집계 목록을 "
+                        + "상위 항목만 남겼습니다. 나머지는 질문하면 도구로 조회합니다.");
+            }
             if (agent.systemTooLarge(conn.contextTokens)) {
                 transcript.block(Transcript.Kind.ERROR, "집계가 모델 컨텍스트(" + conn.contextTokens + ")에 비해 큽니다. "
                         + "고급 설정에서 컨텍스트를 늘리세요.");

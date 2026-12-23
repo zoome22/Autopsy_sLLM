@@ -148,7 +148,8 @@ final class BrowsingDigest {
     List<Map.Entry<String, Integer>> busiestDays = new ArrayList<>();
     int sessions;
     String longestSession = "";
-    List<String> localFiles = new ArrayList<>();
+    /** file:// 로 연 로컬 파일(읽을 수 있게 푼 주소) → 열람 횟수. 같은 파일을 여러 번 열어도 한 줄. */
+    Map<String, Integer> localFiles = new java.util.LinkedHashMap<>();
 
     // Search
     boolean hasSearch;
@@ -247,8 +248,11 @@ final class BrowsingDigest {
                     if (!r.host.isEmpty()) {
                         historyHosts.add(r.host);
                     }
-                    if ("file".equals(WebRecord.schemeOf(r.url)) && d.localFiles.size() < 20) {
-                        d.localFiles.add(r.url);
+                    if ("file".equals(WebRecord.schemeOf(r.url))) {
+                        String f = WebRecord.readable(r.url);
+                        if (d.localFiles.containsKey(f) || d.localFiles.size() < 20) {
+                            d.localFiles.merge(f, 1, Integer::sum);
+                        }
                     }
                     noteAf(afHits, r.url + " " + r.text);
                     break;
@@ -476,11 +480,47 @@ final class BrowsingDigest {
     }
 
     private String range(long a, long b) {
-        return a <= 0 ? "" : time(a) + " ~ " + time(b);
+        return a <= 0 ? "" : span(a, b);
+    }
+
+    /** 기간을 짧게: 같으면 한 번, 같은 날이면 날짜를 한 번만(2025-04-08 14:24~14:50). */
+    private String span(long a, long b) {
+        String x = time(a);
+        String y = time(b);
+        if (x.equals(y)) {
+            return x;
+        }
+        if (x.length() == 16 && y.length() == 16 && x.regionMatches(0, y, 0, 11)) {
+            return x + "~" + y.substring(11);
+        }
+        return x + " ~ " + y;
+    }
+
+    /** 집계를 줄이는 단계: 0 전체, 1 · 2 로 갈수록 목록을 짧게(큰 케이스가 컨텍스트를 다 먹지 않게). */
+    static final int LEVELS = 3;
+
+    private static <T> List<T> head(List<T> l, int[] caps, int level) {
+        int n = caps[Math.min(level, caps.length - 1)];
+        return l.size() > n ? l.subList(0, n) : l;
+    }
+
+    /** 목록을 잘랐으면 그 사실을 적는다(모델이 '전부'로 여기지 않게). */
+    private static String cut(int shown, int total) {
+        return shown < total ? "  (상위 " + shown + "개만 — 나머지는 도구로 조회)" : "";
     }
 
     /** forModel=true 면 탐지 재료를 뺀다(모델이 요약에 사람에 대한 결론을 덧붙이지 않게). */
     String render(boolean forModel) {
+        return render(forModel, 0);
+    }
+
+    String render(boolean forModel, int level) {
+        List<Rank> domains = head(topDomains, new int[] {25, 12, 6}, level);
+        List<Rank> pages = head(topPages, new int[] {10, 6, 3}, level);
+        List<Map.Entry<String, Integer>> days = head(busiestDays, new int[] {7, 5, 3}, level);
+        List<Map.Entry<String, Integer>> keywords = head(topKeywords, new int[] {20, 12, 6}, level);
+        List<Map.Entry<String, Integer>> cookieTop = head(topCookieHosts, new int[] {15, 8, 4}, level);
+        List<Map.Entry<String, Integer>> files = head(new ArrayList<>(localFiles.entrySet()), new int[] {20, 8, 4}, level);
         StringBuilder o = new StringBuilder();
         o.append("[브라우저 활동 집계 — Autopsy 웹 아티팩트를 코드가 사전 집계한 결과, 시간대 ")
                 .append(zoneId).append("]\n");
@@ -501,11 +541,12 @@ final class BrowsingDigest {
             }
             o.append("\n[스킴 분포]\n");
             schemes.forEach(e -> o.append("  ").append(e.getKey()).append(' ').append(e.getValue()).append('\n'));
-            o.append("\n[상위 도메인 — naver.com 처럼 하위 도메인을 합산한 방문 수]\n");
-            for (Rank h : topDomains) {
+            o.append("\n[상위 도메인 — naver.com 처럼 하위 도메인을 합산한 방문 수, 괄호는 처음~마지막 방문]")
+                    .append(cut(domains.size(), topDomains.size())).append('\n');
+            for (Rank h : domains) {
                 o.append("  ").append(h.key).append("  ").append(h.visits).append("회");
                 if (h.first > 0) {
-                    o.append("  (처음 ").append(time(h.first)).append(" · 마지막 ").append(time(h.last)).append(')');
+                    o.append("  (").append(span(h.first, h.last)).append(')');
                 }
                 String subs = h.hostBreakdown(3);
                 if (!subs.isEmpty()) {
@@ -513,9 +554,9 @@ final class BrowsingDigest {
                 }
                 o.append('\n');
             }
-            o.append("\n[상위 사이트·페이지 — URL(링크)별 방문 수]\n");
-            for (Rank p : topPages) {
-                o.append("  ").append(BrowsingAnalysis.clip(p.key, 120)).append("  ").append(p.visits).append("회");
+            o.append("\n[상위 사이트·페이지 — URL(링크)별 방문 수]").append(cut(pages.size(), topPages.size())).append('\n');
+            for (Rank p : pages) {
+                o.append("  ").append(BrowsingAnalysis.clip(WebRecord.readable(p.key), 120)).append("  ").append(p.visits).append("회");
                 if (!p.title.isEmpty()) {
                     o.append("  ").append(BrowsingAnalysis.clip(p.title, 50));
                 }
@@ -535,13 +576,19 @@ final class BrowsingDigest {
             for (int i = 0; i < 7; i++) {
                 o.append("  ").append(dow[i]).append(' ').append(weekday[i]).append('\n');
             }
-            if (!busiestDays.isEmpty()) {
+            if (!days.isEmpty()) {
                 o.append("\n[활동 많은 날]\n");
-                busiestDays.forEach(e -> o.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append("건\n"));
+                days.forEach(e -> o.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append("건\n"));
             }
-            if (!localFiles.isEmpty()) {
-                o.append("\n[로컬 파일 열람 file://]\n");
-                localFiles.forEach(f -> o.append("  ").append(f).append('\n'));
+            if (!files.isEmpty()) {
+                o.append("\n[로컬 파일 열람 file://]").append(cut(files.size(), localFiles.size())).append('\n');
+                for (Map.Entry<String, Integer> f : files) {
+                    o.append("  ").append(BrowsingAnalysis.clip(f.getKey(), 140));
+                    if (f.getValue() > 1) {
+                        o.append("  ").append(f.getValue()).append("회");
+                    }
+                    o.append('\n');
+                }
             }
         }
         if (!topKeywords.isEmpty()) {
@@ -549,16 +596,16 @@ final class BrowsingDigest {
             if (searchFirst > 0) {
                 o.append(", ").append(range(searchFirst, searchLast));
             }
-            o.append("]\n");
-            topKeywords.forEach(e -> o.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append("회\n"));
+            o.append("]").append(cut(keywords.size(), topKeywords.size())).append('\n');
+            keywords.forEach(e -> o.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append("회\n"));
         }
         if (hasCookie) {
             o.append("\n[쿠키 — ").append(cookieRows).append("건 · 도메인 ").append(cookieHosts).append("개");
             if (cookieFirst > 0) {
                 o.append(" · 최종 접근 ").append(range(cookieFirst, cookieLast));
             }
-            o.append("]\n");
-            topCookieHosts.forEach(e -> o.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append("개\n"));
+            o.append("]").append(cut(cookieTop.size(), topCookieHosts.size())).append('\n');
+            cookieTop.forEach(e -> o.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append("개\n"));
         }
         if (hasDownload) {
             o.append("\n[다운로드 — ").append(downloadRows).append("건]\n");
@@ -586,7 +633,7 @@ final class BrowsingDigest {
                     ? " (" + recentBookmarks.size() + "건만 표시)" : "").append('\n');
             for (WebRecord b : recentBookmarks) {
                 o.append("    ").append(b.time > 0 ? time(b.time) : "시각미상        ").append("  ")
-                        .append(b.text).append("  ").append(b.url).append('\n');
+                        .append(b.text).append("  ").append(BrowsingAnalysis.clip(WebRecord.readable(b.url), 160)).append('\n');
             }
         }
         if (hasCache) {
